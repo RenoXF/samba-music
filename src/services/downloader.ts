@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { config } from "../config";
 import { db } from "../db";
 import type {
   DownloadFormat,
@@ -9,9 +10,11 @@ import type {
   Track,
   YoutubePreviewInfo,
 } from "../types";
+import { autoOrganizeSingleTrack } from "./organizer";
 import { scanner } from "./scanner";
 
 type JobListener = (job: DownloadJob) => void;
+type PlaylistsChangedListener = () => void;
 
 const ALLOWED_FORMATS = new Set<DownloadFormat>(["mp3", "m4a", "opus", "flac"]);
 const ALLOWED_QUALITIES = new Set<DownloadQuality>(["0", "192K", "128K"]);
@@ -37,7 +40,27 @@ class YoutubeDownloader {
   private queue: string[] = [];
   private activeProc: { jobId: string; proc: ReturnType<typeof Bun.spawn> } | null = null;
   private listeners = new Set<JobListener>();
+  private playlistsChangedListeners = new Set<PlaylistsChangedListener>();
   private lastEmitAt = new Map<string, number>();
+
+  onPlaylistsChanged(cb: PlaylistsChangedListener): () => void {
+    this.playlistsChangedListeners.add(cb);
+    return () => this.playlistsChangedListeners.delete(cb);
+  }
+
+  private notifyPlaylistsChanged(): void {
+    for (const cb of this.playlistsChangedListeners) {
+      try {
+        cb();
+      } catch {}
+    }
+  }
+
+  private getArchivePath(): string {
+    const dir = path.resolve(config.coverCacheDir, "..");
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, "yt-download-archive.txt");
+  }
 
   private getYtdlpBin(): string | null {
     if (process.env.YTDLP_BIN && fs.existsSync(process.env.YTDLP_BIN)) {
@@ -136,6 +159,53 @@ class YoutubeDownloader {
     return parsed.toString();
   }
 
+  normalizeTarget(rawInput: string): { target: string; isSearchQuery: boolean; isPlaylistUrl: boolean; displayTitle: string } {
+    const trimmed = (rawInput || "").trim();
+    if (!trimmed) throw new Error("Input link atau judul lagu tidak boleh kosong");
+
+    if (/^https?:\/\//i.test(trimmed)) {
+      const url = this.validateUrl(trimmed);
+      const parsed = new URL(url);
+      const isPlaylistUrl =
+        parsed.searchParams.has("list") ||
+        parsed.pathname.includes("/playlist") ||
+        parsed.pathname.includes("/album");
+      return { target: url, isSearchQuery: false, isPlaylistUrl, displayTitle: url };
+    }
+
+    // Plain song title / search query line -> safe ytsearch1:<query>
+    const cleanQuery = trimmed.replace(/^[-]+/, "").replace(/[\x00-\x1f]/g, " ").trim();
+    if (cleanQuery.length < 2) {
+      throw new Error("Judul lagu terlalu pendek");
+    }
+    return {
+      target: `ytsearch1:${cleanQuery}`,
+      isSearchQuery: true,
+      isPlaylistUrl: false,
+      displayTitle: cleanQuery,
+    };
+  }
+
+  parseBatchText(raw: string | string[]): string[] {
+    const lines = Array.isArray(raw) ? raw : String(raw || "").split(/\r?\n/);
+    const seen = new Set<string>();
+    const results: string[] = [];
+    for (const line of lines) {
+      // Strip common bullet / numbering prefixes like "1. ", "- ", "• " (only for non-URLs)
+      let trimmed = String(line || "").trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (!/^https?:\/\//i.test(trimmed)) {
+        trimmed = trimmed.replace(/^(?:\d+[.)]\s*|[-•*]\s+)/, "").trim();
+      }
+      if (!trimmed || trimmed.length < 2) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push(trimmed);
+    }
+    return results;
+  }
+
   subscribe(listener: JobListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -219,6 +289,9 @@ class YoutubeDownloader {
     format?: string;
     quality?: string;
     allowPlaylist?: boolean;
+    autoCategorize?: boolean;
+    targetPlaylistId?: number | null;
+    skipExisting?: boolean;
     customFilename?: string;
     title?: string;
     artist?: string | null;
@@ -229,7 +302,7 @@ class YoutubeDownloader {
       throw new Error(`Tool belum lengkap di server (${caps.missingTools.join(", ")}). Jalankan instalasi di DietPi.`);
     }
 
-    const url = this.validateUrl(input.url);
+    const normalized = this.normalizeTarget(input.url);
     const folder = sanitizeFolderPath(input.folder ?? "YouTube");
     const format: DownloadFormat = ALLOWED_FORMATS.has(input.format as DownloadFormat)
       ? (input.format as DownloadFormat)
@@ -240,18 +313,32 @@ class YoutubeDownloader {
     const rawCustom = (input.customFilename || "").replace(/[/\\]+/g, " ").trim();
     const cleanedCustom = rawCustom ? sanitizeSegment(rawCustom.replace(/\.(mp3|m4a|opus|flac|wav|ogg)$/i, "")) : "";
     const customFilename = cleanedCustom && cleanedCustom !== "." && cleanedCustom !== ".." ? cleanedCustom : null;
+    const allowPlaylist = normalized.isSearchQuery
+      ? false
+      : input.allowPlaylist !== undefined
+        ? Boolean(input.allowPlaylist)
+        : normalized.isPlaylistUrl;
+    const targetPlaylistId =
+      input.targetPlaylistId && Number.isFinite(Number(input.targetPlaylistId))
+        ? Number(input.targetPlaylistId)
+        : null;
 
     const id = crypto.randomBytes(6).toString("hex");
     const job: DownloadJob = {
       id,
-      url,
-      title: customFilename || input.title?.trim() || url,
+      url: normalized.target,
+      title: customFilename || input.title?.trim() || normalized.displayTitle,
       artist: input.artist ?? null,
       thumbnail: input.thumbnail ?? null,
       folder,
       format,
       quality,
-      allowPlaylist: Boolean(input.allowPlaylist),
+      allowPlaylist,
+      autoCategorize: input.autoCategorize !== false,
+      targetPlaylistId,
+      skipExisting: input.skipExisting !== false,
+      isSearchQuery: normalized.isSearchQuery,
+      categoryLabel: null,
       customFilename,
       status: "queued",
       progress: 0,
@@ -259,7 +346,9 @@ class YoutubeDownloader {
       eta: null,
       currentItem: 1,
       totalItems: 1,
-      message: "Menunggu giliran antrean...",
+      message: normalized.isSearchQuery
+        ? `Menunggu antrean pencarian "${normalized.displayTitle}"...`
+        : "Menunggu giliran antrean...",
       error: null,
       trackIds: [],
       tracks: [],
@@ -273,6 +362,75 @@ class YoutubeDownloader {
     this.emit(job, true);
     void this.processNext();
     return job;
+  }
+
+  enqueueBatch(input: {
+    items: string | string[];
+    folder?: string;
+    format?: string;
+    quality?: string;
+    allowPlaylist?: boolean;
+    autoCategorize?: boolean;
+    targetPlaylistId?: number | null;
+    skipExisting?: boolean;
+  }): { jobs: DownloadJob[]; count: number; skippedLines: string[] } {
+    const caps = this.getCapabilities();
+    if (!caps.available) {
+      throw new Error(`Tool belum lengkap di server (${caps.missingTools.join(", ")}). Jalankan instalasi di DietPi.`);
+    }
+
+    const parsed = this.parseBatchText(input.items).slice(0, 200);
+    if (parsed.length === 0) {
+      throw new Error("Masukkan minimal 1 link YouTube, link playlist, atau judul lagu");
+    }
+
+    const jobs: DownloadJob[] = [];
+    const skippedLines: string[] = [];
+
+    for (const entry of parsed) {
+      try {
+        const isUrl = /^https?:\/\//i.test(entry);
+        const isPlaylistLink = isUrl && /[?&]list=|\/playlist|\/album/i.test(entry);
+        const job = this.enqueue({
+          url: entry,
+          folder: input.folder,
+          format: input.format,
+          quality: input.quality,
+          allowPlaylist: input.allowPlaylist !== undefined ? Boolean(input.allowPlaylist) || isPlaylistLink : isPlaylistLink,
+          autoCategorize: input.autoCategorize !== false,
+          targetPlaylistId: input.targetPlaylistId ?? null,
+          skipExisting: input.skipExisting !== false,
+        });
+        jobs.push(job);
+      } catch {
+        skippedLines.push(entry);
+      }
+    }
+
+    return { jobs, count: jobs.length, skippedLines };
+  }
+
+  clearFinishedJobs(): number {
+    let removed = 0;
+    for (const [id, job] of this.jobs.entries()) {
+      if (["completed", "failed", "cancelled"].includes(job.status)) {
+        this.jobs.delete(id);
+        this.lastEmitAt.delete(id);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  cancelAllJobs(): number {
+    let cancelled = 0;
+    for (const job of this.jobs.values()) {
+      if (["queued", "downloading", "converting", "indexing"].includes(job.status)) {
+        this.cancelJob(job.id);
+        cancelled++;
+      }
+    }
+    return cancelled;
   }
 
   cancelJob(jobId: string): DownloadJob | null {
@@ -315,8 +473,8 @@ class YoutubeDownloader {
 
   private trimHistory(): void {
     const all = this.listJobs();
-    if (all.length <= 30) return;
-    for (const old of all.slice(30)) {
+    if (all.length <= 150) return;
+    for (const old of all.slice(150)) {
       if (["completed", "failed", "cancelled"].includes(old.status)) {
         this.jobs.delete(old.id);
         this.lastEmitAt.delete(old.id);
@@ -394,9 +552,11 @@ class YoutubeDownloader {
       "--print",
       "after_move:__FILE__%(filepath)s",
       job.allowPlaylist ? "--yes-playlist" : "--no-playlist",
-      "--",
-      job.url,
     ];
+    if (job.skipExisting) {
+      args.push("--download-archive", this.getArchivePath());
+    }
+    args.push("--", job.url);
 
     const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
     this.activeProc = { jobId: job.id, proc };
@@ -443,12 +603,16 @@ class YoutubeDownloader {
       return;
     }
 
-    // Index downloaded files into database immediately
+    // Index & optionally auto-categorize downloaded files immediately
     const indexedTracks: Track[] = [];
+    const categoriesHit = new Set<string>();
+    let playlistTouched = false;
     if (producedFiles.length > 0) {
       job.status = "indexing";
       job.progress = 98;
-      job.message = `Mengindeks ${producedFiles.length} lagu ke library Samba...`;
+      job.message = job.autoCategorize
+        ? `Mengindeks & merapikan kategori ${producedFiles.length} lagu...`
+        : `Mengindeks ${producedFiles.length} lagu ke library Samba...`;
       this.emit(job, true);
 
       for (const filePath of producedFiles) {
@@ -456,7 +620,6 @@ class YoutubeDownloader {
           if (fs.existsSync(filePath)) {
             let track = await scanner.indexSingleFile(filePath);
             if (track && job.customFilename && producedFiles.length === 1) {
-              // If user provided a custom name like "Artist - Title" or "Title", apply it cleanly to metadata too
               const dashIdx = job.customFilename.indexOf(" - ");
               const customArtist = dashIdx > 0 ? job.customFilename.slice(0, dashIdx).trim() : track.artist;
               const customTitle = dashIdx > 0 ? job.customFilename.slice(dashIdx + 3).trim() : job.customFilename;
@@ -469,6 +632,19 @@ class YoutubeDownloader {
                 mtime_ms: track.mtime_ms,
               });
               if (updated) track = updated;
+            }
+            if (track && job.autoCategorize) {
+              const organized = await autoOrganizeSingleTrack(track, {
+                moveToCategoryFolder: true,
+                addToCategoryPlaylist: true,
+                targetPlaylistId: job.targetPlaylistId,
+              });
+              track = organized.track;
+              categoriesHit.add(organized.category);
+              if (organized.playlistName) playlistTouched = true;
+            } else if (track && job.targetPlaylistId) {
+              await db.addTrackToPlaylist(job.targetPlaylistId, track.id);
+              playlistTouched = true;
             }
             if (track) indexedTracks.push(track);
           }
@@ -492,21 +668,31 @@ class YoutubeDownloader {
     } else {
       scanner.notifyLibraryChanged();
     }
+    if (playlistTouched) {
+      this.notifyPlaylistsChanged();
+    }
 
     job.tracks = indexedTracks;
     job.trackIds = indexedTracks.map((t) => t.id);
+    if (categoriesHit.size > 0) {
+      job.categoryLabel = Array.from(categoriesHit).slice(0, 3).join(", ");
+    }
     if (indexedTracks.length === 1 && indexedTracks[0]) {
       job.title = indexedTracks[0].title;
       job.artist = indexedTracks[0].artist;
+      job.folder = indexedTracks[0].folder;
     }
     job.status = "completed";
     job.progress = 100;
     job.speed = null;
     job.eta = null;
-    job.message =
-      indexedTracks.length > 1
-        ? `Selesai! ${indexedTracks.length} lagu tersimpan ke ${job.folder || "music/"}`
-        : `Selesai tersimpan ke ${job.folder || "music/"}`;
+    if (indexedTracks.length === 0 && job.skipExisting) {
+      job.message = "Sudah pernah diunduh sebelumnya (dilewati otomatis)";
+    } else if (indexedTracks.length > 1) {
+      job.message = `Selesai! ${indexedTracks.length} lagu tersimpan${job.categoryLabel ? ` (${job.categoryLabel})` : ` ke ${job.folder || "music/"}`}`;
+    } else {
+      job.message = `Selesai tersimpan${job.categoryLabel ? ` ke ${job.categoryLabel}` : ` ke ${job.folder || "music/"}`}`;
+    }
     job.finishedAt = new Date().toISOString();
     this.emit(job, true);
   }

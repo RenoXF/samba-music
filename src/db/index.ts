@@ -2,7 +2,7 @@ import { SQL } from "bun";
 import fs from "fs";
 import path from "path";
 import { config } from "../config";
-import type { Playlist, PlaylistTrackRow, Track } from "../types";
+import type { NonstopSource, Playlist, PlaylistTrackRow, Track } from "../types";
 
 export type DbDialect = "postgres" | "sqlite";
 
@@ -157,6 +157,14 @@ class Database {
         track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
         output_mode TEXT NOT NULL DEFAULT 'web',
         played_at ${tsDefault}
+      )
+    `);
+
+    await this.sql.unsafe(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at ${tsDefault}
       )
     `);
 
@@ -445,6 +453,7 @@ class Database {
       album: string;
       filename: string;
       file_path: string;
+      folder?: string;
       mtime_ms?: number;
     }
   ): Promise<Track | null> {
@@ -453,8 +462,8 @@ class Database {
     const rows = await this.sql.unsafe(
       `
       UPDATE tracks
-      SET title = $1, artist = $2, album = $3, filename = $4, file_path = $5, mtime_ms = $6
-      WHERE id = $7
+      SET title = $1, artist = $2, album = $3, filename = $4, file_path = $5, folder = $6, mtime_ms = $7
+      WHERE id = $8
       RETURNING *
       `,
       [
@@ -463,6 +472,7 @@ class Database {
         updates.album,
         updates.filename,
         updates.file_path,
+        updates.folder ?? existing.folder,
         updates.mtime_ms ?? existing.mtime_ms,
         trackId,
       ]
@@ -672,25 +682,160 @@ class Database {
     return this.getPlaylistTracks(playlistId);
   }
 
-  async getRandomPlaylistWithTracks(excludePlaylistId?: number | null): Promise<{
+  async getSetting<T = any>(key: string): Promise<T | null> {
+    try {
+      const rows = await this.sql.unsafe(`SELECT value FROM app_settings WHERE key = $1`, [key]);
+      const raw = (rows as any[])[0]?.value;
+      if (typeof raw !== "string") return null;
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async setSetting(key: string, value: unknown): Promise<void> {
+    const now = new Date().toISOString();
+    const serialized = JSON.stringify(value);
+    await this.sql.unsafe(
+      `
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES ($1, $2, $3)
+      ON CONFLICT (key) DO UPDATE SET
+        value = EXCLUDED.value,
+        updated_at = EXCLUDED.updated_at
+      `,
+      [key, serialized, now]
+    );
+  }
+
+  private shuffleArray<T>(items: T[]): T[] {
+    const arr = items.slice();
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = arr[i]!;
+      arr[i] = arr[j]!;
+      arr[j] = tmp;
+    }
+    return arr;
+  }
+
+  async getRandomNonstopTracks(
+    source: NonstopSource = "playlists",
+    excludeKeys?: string[]
+  ): Promise<{
     playlist: Playlist | null;
+    sourceKey: string | null;
+    label: string;
     tracks: Track[];
+    cycleReset: boolean;
+    resolvedSource: NonstopSource;
   }> {
-    const all = (await this.getAllPlaylists()).filter((p) => (p.track_count ?? 0) > 0);
-    if (all.length > 0) {
-      const candidates =
-        excludePlaylistId && all.length > 1
-          ? all.filter((p) => p.id !== excludePlaylistId)
-          : all;
-      const chosen = candidates[Math.floor(Math.random() * candidates.length)]!;
-      const tracks = await this.getPlaylistTracks(chosen.id);
-      return { playlist: chosen, tracks };
+    const cleanExclude = (excludeKeys || []).filter((k) => typeof k === "string" && k.length > 0);
+    const excludeSet = new Set(cleanExclude);
+    const lastKey = cleanExclude.length > 0 ? cleanExclude[cleanExclude.length - 1]! : null;
+
+    if (source === "playlists") {
+      const all = (await this.getAllPlaylists()).filter((p) => (p.track_count ?? 0) > 0);
+      if (all.length > 0) {
+        let cycleReset = false;
+        let candidates = all.filter((p) => !excludeSet.has(`pl:${p.id}`));
+        if (candidates.length === 0) {
+          cycleReset = true;
+          candidates = lastKey && all.length > 1 ? all.filter((p) => `pl:${p.id}` !== lastKey) : all;
+        }
+        const chosen = candidates[Math.floor(Math.random() * candidates.length)]!;
+        const tracks = await this.getPlaylistTracks(chosen.id);
+        if (tracks.length > 0) {
+          return {
+            playlist: chosen,
+            sourceKey: `pl:${chosen.id}`,
+            label: chosen.name,
+            tracks,
+            cycleReset,
+            resolvedSource: "playlists",
+          };
+        }
+      }
+      // Fallback to folders if no custom playlists exist
+      return this.getRandomNonstopTracks("folders", excludeKeys);
     }
 
-    // Fallback: random tracks from entire library if user has no playlists yet
-    const { tracks } = await this.listTracks({ limit: 500 });
-    const shuffled = [...tracks].sort(() => Math.random() - 0.5).slice(0, 100);
-    return { playlist: null, tracks: shuffled };
+    if (source === "folders") {
+      const folders = (await this.getFolderSummaries()).filter((f) => f.track_count > 0);
+      if (folders.length > 0) {
+        let cycleReset = false;
+        let candidates = folders.filter((f) => !excludeSet.has(`dir:${f.folder}`));
+        if (candidates.length === 0) {
+          cycleReset = true;
+          candidates = lastKey && folders.length > 1 ? folders.filter((f) => `dir:${f.folder}` !== lastKey) : folders;
+        }
+        const chosen = candidates[Math.floor(Math.random() * candidates.length)]!;
+        const { tracks } = await this.listTracks({ folder: chosen.folder, recursive: false, sort: "folder", limit: 500 });
+        if (tracks.length > 0) {
+          return {
+            playlist: null,
+            sourceKey: `dir:${chosen.folder}`,
+            label: chosen.folder ? `Folder: ${chosen.folder}` : "Folder: Root (music/)",
+            tracks,
+            cycleReset,
+            resolvedSource: "folders",
+          };
+        }
+      }
+      // Fallback to all library tracks
+      return this.getRandomNonstopTracks("all", excludeKeys);
+    }
+
+    if (source === "liked") {
+      const { tracks } = await this.listTracks({ liked: true, limit: 1000 });
+      if (tracks.length > 0) {
+        return {
+          playlist: null,
+          sourceKey: "liked",
+          label: "Liked Songs Mix",
+          tracks: this.shuffleArray(tracks),
+          cycleReset: true,
+          resolvedSource: "liked",
+        };
+      }
+      // Fallback to all songs if no liked songs yet
+      return this.getRandomNonstopTracks("all", excludeKeys);
+    }
+
+    // source === "all"
+    const { tracks } = await this.listTracks({ limit: 1000 });
+    const shuffled = this.shuffleArray(tracks).slice(0, 150);
+    return {
+      playlist: null,
+      sourceKey: "all",
+      label: "All Songs Mix",
+      tracks: shuffled,
+      cycleReset: true,
+      resolvedSource: "all",
+    };
+  }
+
+  async getRandomPlaylistWithTracks(
+    excludePlaylistIds?: number | number[] | null
+  ): Promise<{
+    playlist: Playlist | null;
+    tracks: Track[];
+    cycleReset: boolean;
+  }> {
+    const excludeList = Array.isArray(excludePlaylistIds)
+      ? excludePlaylistIds.filter((id) => Number.isFinite(id))
+      : typeof excludePlaylistIds === "number" && Number.isFinite(excludePlaylistIds)
+        ? [excludePlaylistIds]
+        : [];
+    const res = await this.getRandomNonstopTracks(
+      "playlists",
+      excludeList.map((id) => `pl:${id}`)
+    );
+    return {
+      playlist: res.playlist,
+      tracks: res.tracks,
+      cycleReset: res.cycleReset,
+    };
   }
 
   async setPlaylistCover(playlistId: number, coverKey: string | null): Promise<Playlist | null> {

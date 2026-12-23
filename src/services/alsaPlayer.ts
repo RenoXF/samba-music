@@ -1,10 +1,37 @@
 import fs from "fs";
 import { config } from "../config";
 import { db } from "../db";
-import type { AlsaDeviceInfo, AlsaPlayerState, RepeatMode, Track } from "../types";
+import type { AlsaDeviceInfo, AlsaPlayerState, NonstopSource, RepeatMode, Track } from "../types";
 import { scanner } from "./scanner";
 
 type StateListener = (state: AlsaPlayerState) => void;
+
+interface PersistedAlsaState {
+  autoNonstop: boolean;
+  nonstopSource: NonstopSource;
+  normalize: boolean;
+  shouldKeepPlaying: boolean;
+  device: string;
+  volume: number;
+  muted: boolean;
+  shuffle: boolean;
+  repeat: RepeatMode;
+  recentSourceKeys: string[];
+}
+
+const SETTINGS_KEY = "alsa_player_state";
+const NORMALIZE_AF = "lavfi=[dynaudnorm=f=150:g=15:p=0.92]";
+
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = items.slice();
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = arr[i]!;
+    arr[i] = arr[j]!;
+    arr[j] = tmp;
+  }
+  return arr;
+}
 
 class AlsaPlayer {
   private proc: ReturnType<typeof Bun.spawn> | null = null;
@@ -29,13 +56,95 @@ class AlsaPlayer {
   private shuffle = false;
   private repeat: RepeatMode = "off";
   private autoNonstop = true;
+  private nonstopSource: NonstopSource = "playlists";
+  private normalize = true;
   private currentPlaylistId: number | null = null;
   private currentPlaylistName: string | null = null;
+  private currentSourceKey: string | null = null;
   private playedIndicesInQueue = new Set<number>();
+  private recentSourceKeys: string[] = [];
   private consecutiveErrors = 0;
+
+  // 24/7 nonstop resilience state
+  private userStopped = true;
+  private advancing = false;
+  private shuttingDown = false;
+  private recovering = false;
+  private retryAttempt = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastProgressAt = 0;
+  private lastObservedPosition = -1;
+  private initialized = false;
 
   constructor() {
     this.detectPlayer();
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+
+    const saved = await db.getSetting<Partial<PersistedAlsaState> & { recentPlaylistIds?: number[] }>(SETTINGS_KEY);
+    if (saved) {
+      if (typeof saved.autoNonstop === "boolean") this.autoNonstop = saved.autoNonstop;
+      if (
+        saved.nonstopSource === "playlists" ||
+        saved.nonstopSource === "folders" ||
+        saved.nonstopSource === "liked" ||
+        saved.nonstopSource === "all"
+      ) {
+        this.nonstopSource = saved.nonstopSource;
+      }
+      if (typeof saved.normalize === "boolean") this.normalize = saved.normalize;
+      if (typeof saved.device === "string" && saved.device.trim()) this.device = saved.device.trim();
+      if (typeof saved.volume === "number" && Number.isFinite(saved.volume)) {
+        this.volume = Math.max(0, Math.min(100, Math.round(saved.volume)));
+      }
+      if (typeof saved.muted === "boolean") this.muted = saved.muted;
+      if (typeof saved.shuffle === "boolean") this.shuffle = saved.shuffle;
+      if (saved.repeat === "off" || saved.repeat === "all" || saved.repeat === "one") {
+        this.repeat = saved.repeat;
+      }
+      if (Array.isArray(saved.recentSourceKeys)) {
+        this.recentSourceKeys = saved.recentSourceKeys.filter((k) => typeof k === "string" && k.length > 0).slice(-60);
+      } else if (Array.isArray(saved.recentPlaylistIds)) {
+        this.recentSourceKeys = saved.recentPlaylistIds
+          .map(Number)
+          .filter((id) => Number.isFinite(id))
+          .map((id) => `pl:${id}`)
+          .slice(-60);
+      }
+      this.userStopped = !saved.shouldKeepPlaying;
+    }
+
+    this.startWatchdog();
+    this.emit(true);
+
+    // If ALSA was playing 24/7 nonstop before server reboot/restart, auto-resume!
+    if (this.autoNonstop && !this.userStopped && this.playerBinary) {
+      console.log("[ALSA 24/7] Auto-resuming nonstop playback after server startup...");
+      void this.playRandomPlaylist().catch((err) => {
+        console.warn("[ALSA 24/7] Startup resume failed, scheduling retry:", err instanceof Error ? err.message : err);
+        this.scheduleRecovery("Startup resume failed");
+      });
+    }
+  }
+
+  private persistState(): void {
+    const payload: PersistedAlsaState = {
+      autoNonstop: this.autoNonstop,
+      nonstopSource: this.nonstopSource,
+      normalize: this.normalize,
+      shouldKeepPlaying: !this.userStopped && this.status === "playing",
+      device: this.device,
+      volume: Math.round(this.volume),
+      muted: this.muted,
+      shuffle: this.shuffle,
+      repeat: this.repeat,
+      recentSourceKeys: this.recentSourceKeys.slice(-60),
+    };
+    void db.setSetting(SETTINGS_KEY, payload).catch(() => {});
   }
 
   private detectPlayer(): void {
@@ -66,8 +175,11 @@ class AlsaPlayer {
       shuffle: this.shuffle,
       repeat: this.repeat,
       autoNonstop: this.autoNonstop,
+      nonstopSource: this.nonstopSource,
+      normalize: this.normalize,
       currentPlaylistId: this.currentPlaylistId,
       currentPlaylistName: this.currentPlaylistName,
+      recovering: this.recovering,
     };
   }
 
@@ -88,6 +200,91 @@ class AlsaPlayer {
         // ignore listener errors
       }
     }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.recovering = false;
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = setInterval(() => {
+      if (this.shuttingDown || !this.autoNonstop || this.userStopped) return;
+      if (this.status !== "playing" || this.advancing || this.connecting || this.retryTimer) return;
+
+      // Case 1: mpv or IPC socket died silently while status is playing
+      if (!this.proc || !this.socket) {
+        console.warn("[ALSA 24/7 Watchdog] mpv/socket hilang saat status playing, memulihkan...");
+        this.scheduleRecovery("mpv/socket disconnected");
+        return;
+      }
+
+      // Case 2: playback stuck on same timestamp for > 60s
+      if (this.lastProgressAt > 0 && Date.now() - this.lastProgressAt > 60_000) {
+        console.warn("[ALSA 24/7 Watchdog] Playback macet >60 detik, melompat ke lagu berikutnya...");
+        this.lastProgressAt = Date.now();
+        void this.handleTrackEnded();
+      }
+    }, 25_000);
+  }
+
+  private scheduleRecovery(reason: string): void {
+    if (this.shuttingDown || !this.autoNonstop || this.userStopped) return;
+    if (this.retryTimer) return;
+
+    this.recovering = true;
+    const delayMs = Math.min(30_000, 2000 * Math.pow(2, Math.min(this.retryAttempt, 4)));
+    this.retryAttempt++;
+    console.warn(`[ALSA 24/7] ${reason} — mencoba pemulihan otomatis dalam ${Math.round(delayMs / 1000)}s (percobaan #${this.retryAttempt})`);
+    this.emit(true);
+
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (this.shuttingDown || !this.autoNonstop || this.userStopped) {
+        this.recovering = false;
+        this.emit(true);
+        return;
+      }
+      void (async () => {
+        try {
+          if (this.queue.length > 0 && this.consecutiveErrors < 3) {
+            await this.handleTrackEnded();
+          } else {
+            this.consecutiveErrors = 0;
+            if (!this.advancing) {
+              this.advancing = true;
+              try {
+                await this.playRandomPlaylistInternal();
+              } finally {
+                this.advancing = false;
+              }
+            }
+          }
+        } catch (err) {
+          this.error = err instanceof Error ? err.message : String(err);
+          this.scheduleRecovery("Recovery retry failed");
+        }
+      })();
+    }, delayMs);
+  }
+
+  private rememberSourceKey(key: string | null): void {
+    if (!key) return;
+    this.recentSourceKeys = this.recentSourceKeys.filter((k) => k !== key);
+    this.recentSourceKeys.push(key);
+    if (this.recentSourceKeys.length > 60) {
+      this.recentSourceKeys = this.recentSourceKeys.slice(-60);
+    }
+  }
+
+  private applyAudioFilters(): void {
+    if (!this.socket) return;
+    this.sendCommand(["set_property", "replaygain", this.normalize ? "track" : "no"]);
+    this.sendCommand(["set_property", "af", this.normalize ? NORMALIZE_AF : ""]);
   }
 
   async listDevices(): Promise<AlsaDeviceInfo[]> {
@@ -135,7 +332,8 @@ class AlsaPlayer {
     const resumePos = this.position;
 
     this.device = cleaned;
-    await this.shutdownProcess();
+    this.persistState();
+    await this.shutdownProcess(false);
 
     if (resumeTrack && (wasPlaying || wasPaused)) {
       await this.loadCurrentTrack(resumePos, wasPaused);
@@ -161,7 +359,7 @@ class AlsaPlayer {
 
     this.connecting = true;
     try {
-      await this.shutdownProcess();
+      await this.shutdownProcess(false);
 
       try {
         if (fs.existsSync(config.mpvSocketPath)) {
@@ -193,10 +391,15 @@ class AlsaPlayer {
         onExit: (_proc, exitCode) => {
           this.proc = null;
           this.socket = null;
+          if (this.shuttingDown) return;
           if (exitCode !== 0 && this.status === "playing") {
-            this.status = "stopped";
             this.error = `mpv keluar dengan kode ${exitCode}. Cek konfigurasi ALSA device (${this.device}).`;
-            this.emit(true);
+            if (this.autoNonstop && !this.userStopped) {
+              this.scheduleRecovery(`mpv exited (${exitCode})`);
+            } else {
+              this.status = "stopped";
+              this.emit(true);
+            }
           }
         },
       });
@@ -251,6 +454,7 @@ class AlsaPlayer {
     this.sendCommand(["observe_property", 3, "pause"]);
     this.sendCommand(["observe_property", 4, "volume"]);
     this.sendCommand(["observe_property", 5, "mute"]);
+    this.applyAudioFilters();
   }
 
   private sendCommand(command: any[]): void {
@@ -273,6 +477,10 @@ class AlsaPlayer {
     if (msg.event === "property-change") {
       if (msg.name === "time-pos" && typeof msg.data === "number") {
         this.position = msg.data;
+        if (Math.abs(msg.data - this.lastObservedPosition) >= 0.25) {
+          this.lastObservedPosition = msg.data;
+          this.lastProgressAt = Date.now();
+        }
         this.emit(false);
       } else if (msg.name === "duration" && typeof msg.data === "number") {
         this.duration = msg.data;
@@ -280,6 +488,7 @@ class AlsaPlayer {
       } else if (msg.name === "pause" && typeof msg.data === "boolean") {
         if (this.status !== "stopped") {
           this.status = msg.data ? "paused" : "playing";
+          if (!msg.data) this.lastProgressAt = Date.now();
           this.emit(true);
         }
       } else if (msg.name === "volume" && typeof msg.data === "number") {
@@ -291,6 +500,10 @@ class AlsaPlayer {
       }
     } else if (msg.event === "file-loaded") {
       this.consecutiveErrors = 0;
+      this.retryAttempt = 0;
+      this.recovering = false;
+      this.lastProgressAt = Date.now();
+      this.lastObservedPosition = -1;
       if (this.pendingStartSeek !== null && this.pendingStartSeek > 0) {
         this.sendCommand(["seek", this.pendingStartSeek, "absolute"]);
         this.pendingStartSeek = null;
@@ -305,9 +518,14 @@ class AlsaPlayer {
         void this.handleTrackEnded();
       } else if (msg.reason === "error") {
         this.consecutiveErrors++;
-        if (this.autoNonstop && this.consecutiveErrors <= 5) {
-          console.warn(`[ALSA] Skipping unreadable track (${this.consecutiveErrors}/5) in 24/7 nonstop mode`);
-          void this.handleTrackEnded();
+        if (this.autoNonstop && !this.userStopped) {
+          if (this.consecutiveErrors <= 3) {
+            console.warn(`[ALSA 24/7] Melewati lagu error (${this.consecutiveErrors}/3)`);
+            void this.handleTrackEnded();
+          } else {
+            console.warn(`[ALSA 24/7] Beberapa lagu gagal diputar (${this.consecutiveErrors}), ganti playlist dengan jeda...`);
+            this.scheduleRecovery("Multiple unreadable tracks");
+          }
         } else {
           this.error = "Gagal memutar file di ALSA speaker.";
           this.status = "stopped";
@@ -318,79 +536,129 @@ class AlsaPlayer {
   }
 
   private async handleTrackEnded(): Promise<void> {
-    if (this.queue.length === 0) {
-      if (this.autoNonstop) {
-        await this.playRandomPlaylist();
+    if (this.advancing || this.userStopped) return;
+    this.advancing = true;
+    try {
+      if (this.queue.length === 0) {
+        if (this.autoNonstop) {
+          await this.playRandomPlaylistInternal();
+          return;
+        }
+        this.status = "stopped";
+        this.position = 0;
+        this.emit(true);
         return;
       }
-      this.status = "stopped";
-      this.position = 0;
-      this.emit(true);
-      return;
-    }
 
-    if (this.repeat === "one") {
-      await this.loadCurrentTrack(0, false);
-      return;
-    }
-
-    if (this.shuffle && this.queue.length > 1) {
-      this.playedIndicesInQueue.add(this.currentIndex);
-      const unplayed: number[] = [];
-      for (let i = 0; i < this.queue.length; i++) {
-        if (!this.playedIndicesInQueue.has(i)) unplayed.push(i);
-      }
-      if (unplayed.length > 0) {
-        this.currentIndex = unplayed[Math.floor(Math.random() * unplayed.length)]!;
+      if (this.repeat === "one") {
         await this.loadCurrentTrack(0, false);
         return;
       }
-      // Entire current playlist has been played in shuffle mode
-      if (this.autoNonstop && this.repeat !== "all") {
-        await this.playRandomPlaylist();
+
+      if (this.shuffle && this.queue.length > 1) {
+        this.playedIndicesInQueue.add(this.currentIndex);
+        const unplayed: number[] = [];
+        for (let i = 0; i < this.queue.length; i++) {
+          if (!this.playedIndicesInQueue.has(i)) unplayed.push(i);
+        }
+        if (unplayed.length > 0) {
+          this.currentIndex = unplayed[Math.floor(Math.random() * unplayed.length)]!;
+          this.playedIndicesInQueue.add(this.currentIndex);
+          await this.loadCurrentTrack(0, false);
+          return;
+        }
+        // Entire current playlist has been played in shuffle mode
+        if (this.autoNonstop && this.repeat !== "all") {
+          await this.playRandomPlaylistInternal();
+          return;
+        }
+        this.playedIndicesInQueue.clear();
+        let nextIdx = this.currentIndex;
+        while (nextIdx === this.currentIndex) {
+          nextIdx = Math.floor(Math.random() * this.queue.length);
+        }
+        this.currentIndex = nextIdx;
+        this.playedIndicesInQueue.add(this.currentIndex);
+        await this.loadCurrentTrack(0, false);
         return;
       }
-      this.playedIndicesInQueue.clear();
-      let nextIdx = this.currentIndex;
-      while (nextIdx === this.currentIndex) {
-        nextIdx = Math.floor(Math.random() * this.queue.length);
-      }
-      this.currentIndex = nextIdx;
-      await this.loadCurrentTrack(0, false);
-      return;
-    }
 
-    if (this.currentIndex + 1 < this.queue.length) {
-      this.currentIndex++;
-      await this.loadCurrentTrack(0, false);
-    } else if (this.repeat === "all") {
-      this.currentIndex = 0;
-      await this.loadCurrentTrack(0, false);
-    } else if (this.autoNonstop) {
-      await this.playRandomPlaylist();
-    } else {
-      this.status = "stopped";
-      this.position = 0;
-      this.emit(true);
+      if (this.currentIndex + 1 < this.queue.length) {
+        this.currentIndex++;
+        this.playedIndicesInQueue.add(this.currentIndex);
+        await this.loadCurrentTrack(0, false);
+      } else if (this.repeat === "all") {
+        this.currentIndex = 0;
+        this.playedIndicesInQueue = new Set([0]);
+        await this.loadCurrentTrack(0, false);
+      } else if (this.autoNonstop) {
+        await this.playRandomPlaylistInternal();
+      } else {
+        this.status = "stopped";
+        this.position = 0;
+        this.userStopped = true;
+        this.persistState();
+        this.emit(true);
+      }
+    } finally {
+      this.advancing = false;
     }
   }
 
-  async playRandomPlaylist(): Promise<AlsaPlayerState> {
-    const picked = await db.getRandomPlaylistWithTracks(this.currentPlaylistId);
-    if (picked.tracks.length === 0) {
-      this.status = "stopped";
-      this.position = 0;
-      this.emit(true);
-      return this.getState();
+  private async playRandomPlaylistInternal(): Promise<void> {
+    if (this.currentSourceKey) {
+      this.rememberSourceKey(this.currentSourceKey);
+    } else if (this.currentPlaylistId !== null) {
+      this.rememberSourceKey(`pl:${this.currentPlaylistId}`);
     }
-    const list = this.shuffle ? [...picked.tracks].sort(() => Math.random() - 0.5) : picked.tracks;
+
+    const picked = await db.getRandomNonstopTracks(this.nonstopSource, this.recentSourceKeys);
+    if (picked.tracks.length === 0) {
+      if (this.autoNonstop && !this.userStopped) {
+        this.error = "Belum ada lagu di library. Menunggu scan ulang otomatis...";
+        this.scheduleRecovery("Empty library");
+      } else {
+        this.status = "stopped";
+        this.position = 0;
+        this.emit(true);
+      }
+      return;
+    }
+
+    if (picked.cycleReset) {
+      this.recentSourceKeys = [];
+    }
+    if (picked.sourceKey) {
+      this.rememberSourceKey(picked.sourceKey);
+    }
+
+    const list = this.shuffle ? shuffleArray(picked.tracks) : picked.tracks;
     this.queue = list;
     this.currentIndex = 0;
     this.playedIndicesInQueue = new Set([0]);
     this.currentPlaylistId = picked.playlist?.id ?? null;
-    this.currentPlaylistName = picked.playlist?.name ?? "Random Library Mix";
-    console.log(`[ALSA 24/7] Switching to random playlist: "${this.currentPlaylistName}" (${list.length} tracks)`);
+    this.currentPlaylistName = picked.label;
+    this.currentSourceKey = picked.sourceKey;
+    this.userStopped = false;
+    this.persistState();
+    console.log(
+      `[ALSA 24/7] Switching [${this.nonstopSource}] -> "${this.currentPlaylistName}" (${list.length} tracks)`
+    );
     await this.loadCurrentTrack(0, false);
+  }
+
+  async playRandomPlaylist(): Promise<AlsaPlayerState> {
+    this.clearRetryTimer();
+    this.userStopped = false;
+    this.consecutiveErrors = 0;
+    this.retryAttempt = 0;
+    if (this.advancing) return this.getState();
+    this.advancing = true;
+    try {
+      await this.playRandomPlaylistInternal();
+    } finally {
+      this.advancing = false;
+    }
     return this.getState();
   }
 
@@ -401,16 +669,41 @@ class AlsaPlayer {
     const fullPath = scanner.resolveSafePath(track.file_path);
     if (!fs.existsSync(fullPath)) {
       this.error = `File tidak ditemukan: ${track.file_path}`;
+      this.consecutiveErrors++;
       this.emit(true);
+      if (this.autoNonstop && !this.userStopped && !startPaused) {
+        console.warn(`[ALSA 24/7] File hilang (${track.file_path}), melompat otomatis...`);
+        if (this.consecutiveErrors <= 3) {
+          // Defer slightly to avoid deep recursion
+          setTimeout(() => {
+            void this.handleTrackEnded();
+          }, 250);
+        } else {
+          this.scheduleRecovery("Multiple missing audio files");
+        }
+      }
       return;
     }
 
-    await this.ensureMpvRunning();
+    try {
+      await this.ensureMpvRunning();
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      if (this.autoNonstop && !this.userStopped && !startPaused) {
+        this.scheduleRecovery("Failed starting mpv");
+      } else {
+        this.status = "stopped";
+        this.emit(true);
+      }
+      return;
+    }
 
     this.position = startPosition;
     this.duration = track.duration || 0;
     this.pendingStartSeek = startPosition > 0 ? startPosition : null;
     this.status = startPaused ? "paused" : "playing";
+    this.lastProgressAt = Date.now();
+    this.lastObservedPosition = startPosition;
     this.error = null;
 
     this.sendCommand(["loadfile", fullPath, "replace"]);
@@ -418,6 +711,7 @@ class AlsaPlayer {
     this.sendCommand(["set_property", "volume", this.volume]);
     this.sendCommand(["set_property", "mute", this.muted]);
 
+    this.persistState();
     await db.recordPlay(track.id, "alsa").catch(() => {});
     this.emit(true);
   }
@@ -432,12 +726,19 @@ class AlsaPlayer {
     if (tracks.length === 0) {
       throw new Error("Antrean lagu kosong");
     }
+    this.clearRetryTimer();
+    this.userStopped = false;
     this.queue = tracks;
     this.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
     this.playedIndicesInQueue = new Set([this.currentIndex]);
     this.consecutiveErrors = 0;
+    this.retryAttempt = 0;
     this.currentPlaylistId = meta?.playlistId ?? null;
     this.currentPlaylistName = meta?.playlistName ?? null;
+    this.currentSourceKey = this.currentPlaylistId ? `pl:${this.currentPlaylistId}` : null;
+    if (this.currentSourceKey) {
+      this.rememberSourceKey(this.currentSourceKey);
+    }
     await this.loadCurrentTrack(startPosition, false);
     return this.getState();
   }
@@ -447,7 +748,9 @@ class AlsaPlayer {
     if (!track) throw new Error("Lagu tidak ditemukan");
     this.queue.push(track);
     if (this.currentIndex === -1) {
+      this.userStopped = false;
       this.currentIndex = 0;
+      this.playedIndicesInQueue = new Set([0]);
       await this.loadCurrentTrack(0, false);
     } else {
       this.emit(true);
@@ -455,23 +758,107 @@ class AlsaPlayer {
     return this.getState();
   }
 
+  async insertNextInQueue(trackId: number): Promise<AlsaPlayerState> {
+    const track = await db.getTrackById(trackId);
+    if (!track) throw new Error("Lagu tidak ditemukan");
+    if (this.queue.length === 0 || this.currentIndex < 0) {
+      this.userStopped = false;
+      this.queue = [track];
+      this.currentIndex = 0;
+      this.playedIndicesInQueue = new Set([0]);
+      await this.loadCurrentTrack(0, false);
+      return this.getState();
+    }
+    const insertIdx = Math.min(this.currentIndex + 1, this.queue.length);
+    this.queue.splice(insertIdx, 0, track);
+    const rebuilt = new Set<number>();
+    for (const p of this.playedIndicesInQueue) {
+      rebuilt.add(p >= insertIdx ? p + 1 : p);
+    }
+    this.playedIndicesInQueue = rebuilt;
+    this.emit(true);
+    return this.getState();
+  }
+
+  async removeFromQueue(index: number): Promise<AlsaPlayerState> {
+    if (index < 0 || index >= this.queue.length) return this.getState();
+    const wasCurrent = index === this.currentIndex;
+    const wasPlaying = this.status === "playing";
+    this.queue.splice(index, 1);
+
+    const rebuilt = new Set<number>();
+    for (const p of this.playedIndicesInQueue) {
+      if (p < index) rebuilt.add(p);
+      else if (p > index) rebuilt.add(p - 1);
+    }
+    this.playedIndicesInQueue = rebuilt;
+
+    if (this.queue.length === 0) {
+      this.currentIndex = -1;
+      await this.stop();
+    } else if (wasCurrent) {
+      this.currentIndex = Math.min(this.currentIndex, this.queue.length - 1);
+      if (wasPlaying) {
+        await this.loadCurrentTrack(0, false);
+      } else {
+        this.emit(true);
+      }
+    } else if (index < this.currentIndex) {
+      this.currentIndex--;
+      this.emit(true);
+    } else {
+      this.emit(true);
+    }
+    return this.getState();
+  }
+
+  async clearQueue(keepCurrent = true): Promise<AlsaPlayerState> {
+    if (keepCurrent && this.currentIndex >= 0 && this.currentIndex < this.queue.length) {
+      const cur = this.queue[this.currentIndex]!;
+      this.queue = [cur];
+      this.currentIndex = 0;
+      this.playedIndicesInQueue = new Set([0]);
+      this.emit(true);
+      return this.getState();
+    }
+    this.queue = [];
+    this.currentIndex = -1;
+    this.playedIndicesInQueue.clear();
+    return this.stop();
+  }
+
   async pause(): Promise<AlsaPlayerState> {
-    if (!this.socket || this.status === "stopped") return this.getState();
+    this.clearRetryTimer();
+    this.userStopped = true;
+    if (!this.socket || this.status === "stopped") {
+      this.persistState();
+      return this.getState();
+    }
     this.sendCommand(["set_property", "pause", true]);
     this.status = "paused";
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
 
   async resume(): Promise<AlsaPlayerState> {
-    if (this.status === "stopped" && this.queue.length > 0) {
+    this.clearRetryTimer();
+    this.userStopped = false;
+    if (this.queue.length === 0) {
+      if (this.autoNonstop) {
+        return this.playRandomPlaylist();
+      }
+      return this.getState();
+    }
+    if (this.status === "stopped" || !this.socket) {
       if (this.currentIndex < 0) this.currentIndex = 0;
       await this.loadCurrentTrack(this.position, false);
       return this.getState();
     }
-    if (!this.socket) return this.getState();
     this.sendCommand(["set_property", "pause", false]);
     this.status = "playing";
+    this.lastProgressAt = Date.now();
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
@@ -482,27 +869,75 @@ class AlsaPlayer {
   }
 
   async stop(): Promise<AlsaPlayerState> {
+    this.clearRetryTimer();
+    this.userStopped = true;
+    this.consecutiveErrors = 0;
+    this.retryAttempt = 0;
     if (this.socket) {
       this.ignoreNextEof = true;
       this.sendCommand(["stop"]);
     }
     this.status = "stopped";
     this.position = 0;
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
 
   async next(): Promise<AlsaPlayerState> {
-    if (this.queue.length === 0) return this.getState();
+    this.clearRetryTimer();
+    this.userStopped = false;
+    if (this.queue.length === 0) {
+      if (this.autoNonstop) return this.playRandomPlaylist();
+      return this.getState();
+    }
+
     if (this.shuffle && this.queue.length > 1) {
+      this.playedIndicesInQueue.add(this.currentIndex);
+      const unplayed: number[] = [];
+      for (let i = 0; i < this.queue.length; i++) {
+        if (!this.playedIndicesInQueue.has(i)) unplayed.push(i);
+      }
+      if (unplayed.length > 0) {
+        this.currentIndex = unplayed[Math.floor(Math.random() * unplayed.length)]!;
+        this.playedIndicesInQueue.add(this.currentIndex);
+        await this.loadCurrentTrack(0, false);
+        return this.getState();
+      }
+      if (this.autoNonstop && this.repeat !== "all") {
+        return this.playRandomPlaylist();
+      }
+      this.playedIndicesInQueue.clear();
       let nextIdx = this.currentIndex;
       while (nextIdx === this.currentIndex) {
         nextIdx = Math.floor(Math.random() * this.queue.length);
       }
       this.currentIndex = nextIdx;
-    } else {
-      this.currentIndex = (this.currentIndex + 1) % this.queue.length;
+      this.playedIndicesInQueue.add(this.currentIndex);
+      await this.loadCurrentTrack(0, false);
+      return this.getState();
     }
+
+    if (this.currentIndex + 1 < this.queue.length) {
+      this.currentIndex++;
+      this.playedIndicesInQueue.add(this.currentIndex);
+      await this.loadCurrentTrack(0, false);
+      return this.getState();
+    }
+
+    if (this.repeat === "all") {
+      this.currentIndex = 0;
+      this.playedIndicesInQueue = new Set([0]);
+      await this.loadCurrentTrack(0, false);
+      return this.getState();
+    }
+
+    if (this.autoNonstop) {
+      return this.playRandomPlaylist();
+    }
+
+    this.currentIndex = 0;
+    this.playedIndicesInQueue = new Set([0]);
     await this.loadCurrentTrack(0, false);
     return this.getState();
   }
@@ -513,7 +948,9 @@ class AlsaPlayer {
       await this.seek(0);
       return this.getState();
     }
+    this.userStopped = false;
     this.currentIndex = (this.currentIndex - 1 + this.queue.length) % this.queue.length;
+    this.playedIndicesInQueue.add(this.currentIndex);
     await this.loadCurrentTrack(0, false);
     return this.getState();
   }
@@ -537,6 +974,7 @@ class AlsaPlayer {
     if (this.socket) {
       this.sendCommand(["set_property", "volume", this.volume]);
     }
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
@@ -546,24 +984,54 @@ class AlsaPlayer {
     if (this.socket) {
       this.sendCommand(["set_property", "mute", muted]);
     }
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
 
   setShuffle(enabled: boolean): AlsaPlayerState {
     this.shuffle = enabled;
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
 
   setRepeat(mode: RepeatMode): AlsaPlayerState {
     this.repeat = mode;
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
 
   setAutoNonstop(enabled: boolean): AlsaPlayerState {
     this.autoNonstop = enabled;
+    if (enabled && this.repeat !== "off") {
+      // Ensure random playlist auto-switch can trigger when current playlist ends
+      this.repeat = "off";
+    }
+    if (!enabled) {
+      this.clearRetryTimer();
+    }
+    this.persistState();
+    this.emit(true);
+    return this.getState();
+  }
+
+  setNonstopSource(source: NonstopSource): AlsaPlayerState {
+    if (source !== "playlists" && source !== "folders" && source !== "liked" && source !== "all") {
+      return this.getState();
+    }
+    this.nonstopSource = source;
+    this.recentSourceKeys = [];
+    this.persistState();
+    this.emit(true);
+    return this.getState();
+  }
+
+  setNormalize(enabled: boolean): AlsaPlayerState {
+    this.normalize = enabled;
+    this.applyAudioFilters();
+    this.persistState();
     this.emit(true);
     return this.getState();
   }
@@ -583,13 +1051,27 @@ class AlsaPlayer {
     const idx = this.queue.findIndex((t) => t.id === trackId);
     if (idx === -1) return;
     const wasCurrent = idx === this.currentIndex;
+    const wasPlaying = this.status === "playing";
     this.queue.splice(idx, 1);
+
+    // Rebuild playedIndicesInQueue after splice
+    const rebuilt = new Set<number>();
+    for (const p of this.playedIndicesInQueue) {
+      if (p < idx) rebuilt.add(p);
+      else if (p > idx) rebuilt.add(p - 1);
+    }
+    this.playedIndicesInQueue = rebuilt;
+
     if (this.queue.length === 0) {
       this.currentIndex = -1;
-      await this.stop();
+      if (wasPlaying && this.autoNonstop && !this.userStopped) {
+        await this.playRandomPlaylist();
+      } else {
+        await this.stop();
+      }
     } else if (wasCurrent) {
       this.currentIndex = Math.min(this.currentIndex, this.queue.length - 1);
-      if (this.status === "playing") {
+      if (wasPlaying) {
         await this.loadCurrentTrack(0, false);
       } else {
         await this.stop();
@@ -602,7 +1084,15 @@ class AlsaPlayer {
     }
   }
 
-  async shutdownProcess(): Promise<void> {
+  async shutdownProcess(isServerShutdown = true): Promise<void> {
+    if (isServerShutdown) {
+      this.shuttingDown = true;
+      this.clearRetryTimer();
+      if (this.watchdogTimer) {
+        clearInterval(this.watchdogTimer);
+        this.watchdogTimer = null;
+      }
+    }
     if (this.socket) {
       try {
         this.socket.end();

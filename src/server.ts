@@ -8,7 +8,7 @@ import { downloader } from "./services/downloader";
 import { saveCoverBuffer } from "./services/metadata";
 import { scanner } from "./services/scanner";
 import { serveAudioRange, serveCover } from "./services/stream";
-import type { RepeatMode } from "./types";
+import type { NonstopSource, RepeatMode } from "./types";
 
 const PUBLIC_DIR = path.resolve(import.meta.dir, "../public");
 
@@ -23,7 +23,18 @@ const STATIC_MIME: Record<string, string> = {
   ".webp": "image/webp",
 };
 
+interface ClientSessionInfo {
+  sessionId: string;
+  label: string;
+  status: "stopped" | "playing" | "paused";
+  trackTitle: string | null;
+  trackArtist: string | null;
+  playlistName: string | null;
+  updatedAt: number;
+}
+
 const wsClients = new Set<ServerWebSocket<unknown>>();
+const wsSessions = new Map<ServerWebSocket<unknown>, ClientSessionInfo>();
 
 function broadcast(payload: unknown): void {
   const raw = JSON.stringify(payload);
@@ -32,8 +43,24 @@ function broadcast(payload: unknown): void {
       ws.send(raw);
     } catch {
       wsClients.delete(ws);
+      wsSessions.delete(ws);
     }
   }
+}
+
+function getActiveSessionsList(): ClientSessionInfo[] {
+  const byId = new Map<string, ClientSessionInfo>();
+  for (const info of wsSessions.values()) {
+    const prev = byId.get(info.sessionId);
+    if (!prev || info.updatedAt >= prev.updatedAt) {
+      byId.set(info.sessionId, info);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function broadcastSessions(): void {
+  broadcast({ type: "sessions_update", data: getActiveSessionsList() });
 }
 
 function json(data: unknown, status = 200): Response {
@@ -86,6 +113,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
         dbDialect: db.dialect,
         scanning: scanner.scanning,
         lastScan: scanner.lastScan,
+        autoScanMinutes: config.autoScanMinutes,
         stats,
         alsa: {
           available: alsaPlayer.getState().available,
@@ -147,6 +175,16 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
         offset,
       });
       return json(result);
+    }
+
+    // Hydrate tracks by IDs (for independent browser session restore)
+    if (pathname === "/api/tracks/batch" && method === "POST") {
+      const body = await parseBody<{ trackIds?: number[] }>(req);
+      const ids = Array.isArray(body.trackIds)
+        ? body.trackIds.map(Number).filter((n) => Number.isFinite(n)).slice(0, 500)
+        : [];
+      const tracks = await db.getTracksByIds(ids);
+      return json({ tracks });
     }
 
     // Upload audio files
@@ -390,9 +428,31 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
     }
 
     if (pathname === "/api/playlists/random" && method === "GET") {
+      const sourceParam = url.searchParams.get("source");
+      const source: NonstopSource =
+        sourceParam === "folders" || sourceParam === "liked" || sourceParam === "all"
+          ? sourceParam
+          : "playlists";
+      const excludeKeysParam = url.searchParams.get("excludeKeys");
+      const excludeIdsParam = url.searchParams.get("excludeIds");
       const excludeParam = url.searchParams.get("excludeId");
-      const excludeId = excludeParam ? Number(excludeParam) : null;
-      const picked = await db.getRandomPlaylistWithTracks(Number.isFinite(excludeId) ? excludeId : null);
+      let excludeKeys: string[] = [];
+      if (excludeKeysParam) {
+        excludeKeys = excludeKeysParam
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else if (excludeIdsParam) {
+        excludeKeys = excludeIdsParam
+          .split(",")
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isFinite(n))
+          .map((n) => `pl:${n}`);
+      } else if (excludeParam) {
+        const single = Number(excludeParam);
+        if (Number.isFinite(single)) excludeKeys = [`pl:${single}`];
+      }
+      const picked = await db.getRandomNonstopTracks(source, excludeKeys);
       return json(picked);
     }
 
@@ -548,10 +608,41 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       return json(alsaPlayer.setAutoNonstop(Boolean(body.enabled)));
     }
 
+    if (pathname === "/api/alsa/nonstop-source" && method === "POST") {
+      const body = await parseBody<{ source?: NonstopSource }>(req);
+      const src: NonstopSource =
+        body.source === "folders" || body.source === "liked" || body.source === "all"
+          ? body.source
+          : "playlists";
+      return json(alsaPlayer.setNonstopSource(src));
+    }
+
+    if (pathname === "/api/alsa/normalize" && method === "POST") {
+      const body = await parseBody<{ enabled?: boolean }>(req);
+      return json(alsaPlayer.setNormalize(Boolean(body.enabled)));
+    }
+
     if (pathname === "/api/alsa/queue/add" && method === "POST") {
       const body = await parseBody<{ trackId?: number }>(req);
       if (!body.trackId) return errorJson("trackId wajib diisi", 400);
       return json(await alsaPlayer.appendToQueue(Number(body.trackId)));
+    }
+
+    if (pathname === "/api/alsa/queue/next" && method === "POST") {
+      const body = await parseBody<{ trackId?: number }>(req);
+      if (!body.trackId) return errorJson("trackId wajib diisi", 400);
+      return json(await alsaPlayer.insertNextInQueue(Number(body.trackId)));
+    }
+
+    if (pathname === "/api/alsa/queue/clear" && method === "POST") {
+      const body = await parseBody<{ keepCurrent?: boolean }>(req);
+      return json(await alsaPlayer.clearQueue(body.keepCurrent !== false));
+    }
+
+    const alsaQueueItemMatch = /^\/api\/alsa\/queue\/(\d+)$/.exec(pathname);
+    if (alsaQueueItemMatch && method === "DELETE") {
+      const idx = Number(alsaQueueItemMatch[1]);
+      return json(await alsaPlayer.removeFromQueue(idx));
     }
 
     if (pathname === "/api/alsa/pause" && method === "POST") {
@@ -615,6 +706,9 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
         format?: string;
         quality?: string;
         allowPlaylist?: boolean;
+        autoCategorize?: boolean;
+        targetPlaylistId?: number | null;
+        skipExisting?: boolean;
         customFilename?: string;
         title?: string;
         artist?: string | null;
@@ -626,12 +720,51 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
         format: body.format,
         quality: body.quality,
         allowPlaylist: body.allowPlaylist,
+        autoCategorize: body.autoCategorize,
+        targetPlaylistId: body.targetPlaylistId,
+        skipExisting: body.skipExisting,
         customFilename: body.customFilename,
         title: body.title,
         artist: body.artist,
         thumbnail: body.thumbnail,
       });
       return json(job, 202);
+    }
+
+    if (pathname === "/api/yt/batch" && method === "POST") {
+      const body = await parseBody<{
+        items?: string | string[];
+        folder?: string;
+        format?: string;
+        quality?: string;
+        allowPlaylist?: boolean;
+        autoCategorize?: boolean;
+        targetPlaylistId?: number | null;
+        skipExisting?: boolean;
+      }>(req);
+      const result = downloader.enqueueBatch({
+        items: body.items ?? "",
+        folder: body.folder,
+        format: body.format,
+        quality: body.quality,
+        allowPlaylist: body.allowPlaylist,
+        autoCategorize: body.autoCategorize,
+        targetPlaylistId: body.targetPlaylistId,
+        skipExisting: body.skipExisting,
+      });
+      return json(result, 202);
+    }
+
+    if (pathname === "/api/yt/jobs/clear" && method === "POST") {
+      const removed = downloader.clearFinishedJobs();
+      broadcast({ type: "download_jobs", data: downloader.listJobs() });
+      return json({ removed, jobs: downloader.listJobs() });
+    }
+
+    if (pathname === "/api/yt/jobs/cancel-all" && method === "POST") {
+      const cancelled = downloader.cancelAllJobs();
+      broadcast({ type: "download_jobs", data: downloader.listJobs() });
+      return json({ cancelled, jobs: downloader.listJobs() });
     }
 
     const ytJobMatch = /^\/api\/yt\/jobs\/([a-zA-Z0-9_-]+)(?:\/(cancel))?$/.exec(pathname);
@@ -696,12 +829,30 @@ async function main() {
   downloader.subscribe((job) => {
     broadcast({ type: "download_update", data: job });
   });
+  downloader.onPlaylistsChanged(() => {
+    broadcast({ type: "playlists_updated" });
+  });
   scanner.onLibraryChanged(() => {
     broadcast({ type: "library_updated" });
   });
 
+  // Restore persisted ALSA settings & auto-resume 24/7 nonstop if active before restart
+  await alsaPlayer.init();
+
   // Initial background scan
   void scanner.scanAll(false);
+
+  // Periodic lightweight incremental Samba auto-scan
+  let autoScanTimer: ReturnType<typeof setInterval> | null = null;
+  if (config.autoScanMinutes > 0) {
+    autoScanTimer = setInterval(() => {
+      if (!scanner.scanning) {
+        void scanner.scanAll(false).catch((err) => {
+          console.warn("[AutoScan] Failed:", err instanceof Error ? err.message : err);
+        });
+      }
+    }, config.autoScanMinutes * 60_000);
+  }
 
   const server = Bun.serve({
     hostname: config.host,
@@ -727,18 +878,38 @@ async function main() {
         wsClients.add(ws);
         ws.send(JSON.stringify({ type: "alsa_state", data: alsaPlayer.getState() }));
         ws.send(JSON.stringify({ type: "download_jobs", data: downloader.listJobs() }));
+        ws.send(JSON.stringify({ type: "sessions_update", data: getActiveSessionsList() }));
       },
       close(ws) {
         wsClients.delete(ws);
+        if (wsSessions.delete(ws)) {
+          broadcastSessions();
+        }
       },
-      message() {
-        // Control commands go through REST API for reliability
+      message(ws, raw) {
+        try {
+          const msg = JSON.parse(typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8"));
+          if (msg && msg.type === "session_state" && typeof msg.sessionId === "string" && msg.sessionId.trim()) {
+            wsSessions.set(ws, {
+              sessionId: msg.sessionId.trim().slice(0, 40),
+              label: String(msg.label || "Browser").slice(0, 48),
+              status: msg.status === "playing" || msg.status === "paused" ? msg.status : "stopped",
+              trackTitle: typeof msg.trackTitle === "string" ? msg.trackTitle.slice(0, 140) : null,
+              trackArtist: typeof msg.trackArtist === "string" ? msg.trackArtist.slice(0, 100) : null,
+              playlistName: typeof msg.playlistName === "string" ? msg.playlistName.slice(0, 100) : null,
+              updatedAt: Date.now(),
+            });
+            broadcastSessions();
+          }
+        } catch {
+          // ignore malformed messages
+        }
       },
     },
   });
 
   console.log(`\n🎵 SambaFy Music Player running at http://${server.hostname}:${server.port}`);
-  console.log(`📁 Samba Music Dir : ${config.musicDir}`);
+  console.log(`📁 Samba Music Dir : ${config.musicDir}${config.autoScanMinutes > 0 ? ` (auto-scan tiap ${config.autoScanMinutes} mnt)` : ""}`);
   console.log(`🗄️  Database        : ${db.dialect} (${db.connectionLabel})`);
   console.log(
     `🔊 ALSA Speaker    : ${
@@ -748,8 +919,9 @@ async function main() {
 
   const shutdown = async () => {
     console.log("\n[Server] Shutting down...");
+    if (autoScanTimer) clearInterval(autoScanTimer);
     downloader.shutdown();
-    await alsaPlayer.shutdownProcess();
+    await alsaPlayer.shutdownProcess(true);
     server.stop(true);
     process.exit(0);
   };

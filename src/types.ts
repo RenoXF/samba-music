@@ -40,6 +40,7 @@ export interface PlaylistTrackRow extends Track {
 
 export type RepeatMode = "off" | "all" | "one";
 export type OutputMode = "web" | "alsa";
+export type NonstopSource = "playlists" | "folders" | "liked" | "all";
 
 export interface AlsaPlayerState {
   available: boolean;
@@ -57,8 +58,11 @@ export interface AlsaPlayerState {
   shuffle: boolean;
   repeat: RepeatMode;
   autoNonstop: boolean;
+  nonstopSource: NonstopSource;
+  normalize: boolean;
   currentPlaylistId: number | null;
   currentPlaylistName: string | null;
+  recovering?: boolean;
 }
 
 export interface AlsaDeviceInfo {
@@ -82,6 +86,11 @@ export interface DownloadJob {
   format: DownloadFormat;
   quality: DownloadQuality;
   allowPlaylist: boolean;
+  autoCategorize: boolean;
+  targetPlaylistId: number | null;
+  skipExisting: boolean;
+  isSearchQuery: boolean;
+  categoryLabel: string | null;
   customFilename: string | null;
   status: DownloadStatus;
   progress: number;

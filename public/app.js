@@ -4,13 +4,47 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+  function getOrCreateSessionId() {
+    let id = sessionStorage.getItem("sambafy_session_id");
+    if (!id) {
+      id = `s_${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36).slice(-3)}`;
+      sessionStorage.setItem("sambafy_session_id", id);
+    }
+    return id;
+  }
+
+  function detectDeviceLabel() {
+    const ua = navigator.userAgent || "";
+    if (/iPhone/i.test(ua)) return "iPhone";
+    if (/iPad/i.test(ua)) return "iPad";
+    if (/Android/i.test(ua)) return "HP Android";
+    if (/Macintosh|Mac OS/i.test(ua)) return "Mac";
+    if (/Windows/i.test(ua)) return "Windows";
+    if (/Linux/i.test(ua)) return "Linux";
+    return "Browser";
+  }
+
+  const SESSION_ID = getOrCreateSessionId();
+  const DEVICE_LABEL = detectDeviceLabel();
+  const SESSION_STORAGE_KEY = `sambafy_web_session_${SESSION_ID}`;
+  const LATEST_SESSION_KEY = "sambafy_web_session_latest";
+
   // ==================== APP STATE ====================
   const state = {
+    sessionId: SESSION_ID,
+    deviceLabel: DEVICE_LABEL,
+    otherSessions: [],
     view: "home",
     viewParam: "",
     searchQuery: "",
     sort: "artist",
-    outputMode: localStorage.getItem("sambafy_output") === "alsa" ? "alsa" : "web",
+    outputMode: sessionStorage.getItem("sambafy_output_tab") === "alsa"
+      ? "alsa"
+      : sessionStorage.getItem("sambafy_output_tab") === "web"
+        ? "web"
+        : localStorage.getItem("sambafy_output") === "alsa"
+          ? "alsa"
+          : "web",
     playlists: [],
     health: null,
     alsa: {
@@ -27,6 +61,8 @@
       shuffle: false,
       repeat: "off",
       autoNonstop: true,
+      nonstopSource: "playlists",
+      normalize: true,
       currentPlaylistId: null,
       currentPlaylistName: null,
       error: null,
@@ -44,10 +80,19 @@
       shuffle: false,
       repeat: "off",
       autoNonstop: localStorage.getItem("sambafy_nonstop") !== "false",
+      nonstopSource: localStorage.getItem("sambafy_nonstop_source") || "playlists",
       currentPlaylistId: null,
       currentPlaylistName: null,
+      currentSourceKey: null,
       playedIndices: new Set(),
+      recentSourceKeys: [],
       consecutiveErrors: 0,
+      userStopped: true,
+      isTransitioning: false,
+      retryTimer: null,
+      retryAttempt: 0,
+      stallTimer: null,
+      wakeLock: null,
     },
     isSeeking: false,
     uploadFiles: [],
@@ -70,6 +115,163 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function shuffleArray(items) {
+    const arr = items.slice();
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+    return arr;
+  }
+
+  function rememberWebSourceKey(key) {
+    if (!key) return;
+    state.web.recentSourceKeys = state.web.recentSourceKeys.filter((k) => k !== key);
+    state.web.recentSourceKeys.push(key);
+    if (state.web.recentSourceKeys.length > 60) {
+      state.web.recentSourceKeys = state.web.recentSourceKeys.slice(-60);
+    }
+  }
+
+  function clearWebTimers() {
+    if (state.web.retryTimer) {
+      clearTimeout(state.web.retryTimer);
+      state.web.retryTimer = null;
+    }
+    if (state.web.stallTimer) {
+      clearTimeout(state.web.stallTimer);
+      state.web.stallTimer = null;
+    }
+  }
+
+  async function syncWakeLock(active) {
+    if (!("wakeLock" in navigator)) return;
+    try {
+      if (active && state.web.autoNonstop && !state.web.userStopped) {
+        if (!state.web.wakeLock) {
+          state.web.wakeLock = await navigator.wakeLock.request("screen");
+          state.web.wakeLock.addEventListener("release", () => {
+            state.web.wakeLock = null;
+          });
+        }
+      } else if (state.web.wakeLock) {
+        await state.web.wakeLock.release();
+        state.web.wakeLock = null;
+      }
+    } catch {
+      // Ignore Wake Lock rejections (e.g. background tab or unsupported policy)
+    }
+  }
+
+  let lastWebSessionSave = 0;
+  function saveWebSessionState(force = false) {
+    const now = Date.now();
+    if (!force && now - lastWebSessionSave < 2500) return;
+    lastWebSessionSave = now;
+    try {
+      const payload = {
+        queueTrackIds: state.web.queue.map((t) => t.id).slice(0, 500),
+        currentIndex: state.web.currentIndex,
+        position: Math.floor(state.web.position || 0),
+        currentPlaylistId: state.web.currentPlaylistId,
+        currentPlaylistName: state.web.currentPlaylistName,
+        shuffle: state.web.shuffle,
+        repeat: state.web.repeat,
+        autoNonstop: state.web.autoNonstop,
+        nonstopSource: state.web.nonstopSource,
+        volume: state.web.volume,
+        muted: state.web.muted,
+        recentSourceKeys: state.web.recentSourceKeys.slice(-40),
+        savedAt: now,
+      };
+      const raw = JSON.stringify(payload);
+      sessionStorage.setItem(SESSION_STORAGE_KEY, raw);
+      localStorage.setItem(LATEST_SESSION_KEY, raw);
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  async function restoreWebSessionState() {
+    try {
+      const raw = sessionStorage.getItem(SESSION_STORAGE_KEY) || localStorage.getItem(LATEST_SESSION_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (typeof saved.volume === "number" && Number.isFinite(saved.volume)) {
+        state.web.volume = Math.max(0, Math.min(100, saved.volume));
+        audioEl.volume = state.web.volume / 100;
+      }
+      if (typeof saved.muted === "boolean") {
+        state.web.muted = saved.muted;
+        audioEl.muted = saved.muted;
+      }
+      if (typeof saved.shuffle === "boolean") state.web.shuffle = saved.shuffle;
+      if (saved.repeat === "off" || saved.repeat === "all" || saved.repeat === "one") {
+        state.web.repeat = saved.repeat;
+      }
+      if (typeof saved.autoNonstop === "boolean") state.web.autoNonstop = saved.autoNonstop;
+      if (["playlists", "folders", "liked", "all"].includes(saved.nonstopSource)) {
+        state.web.nonstopSource = saved.nonstopSource;
+      }
+      if (Array.isArray(saved.recentSourceKeys)) {
+        state.web.recentSourceKeys = saved.recentSourceKeys.filter((k) => typeof k === "string" && k.length > 0).slice(-40);
+      } else if (Array.isArray(saved.recentPlaylistIds)) {
+        state.web.recentSourceKeys = saved.recentPlaylistIds
+          .map(Number)
+          .filter(Number.isFinite)
+          .map((id) => `pl:${id}`)
+          .slice(-40);
+      }
+
+      if (Array.isArray(saved.queueTrackIds) && saved.queueTrackIds.length > 0) {
+        const res = await api("/api/tracks/batch", {
+          method: "POST",
+          body: JSON.stringify({ trackIds: saved.queueTrackIds }),
+        });
+        if (Array.isArray(res.tracks) && res.tracks.length > 0) {
+          state.web.queue = res.tracks;
+          const idx = Math.max(0, Math.min(Number(saved.currentIndex) || 0, res.tracks.length - 1));
+          state.web.currentIndex = idx;
+          state.web.playedIndices = new Set([idx]);
+          state.web.currentPlaylistId = saved.currentPlaylistId ?? null;
+          state.web.currentPlaylistName = saved.currentPlaylistName ?? null;
+          state.web.position = Math.max(0, Number(saved.position) || 0);
+          state.web.duration = res.tracks[idx]?.duration || 0;
+          state.web.status = "paused";
+          state.web.userStopped = true;
+        }
+      }
+    } catch {
+      // ignore corrupted session storage
+    }
+  }
+
+  let lastReportedSessionKey = "";
+  function reportWebSessionToServer(force = false) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    const cur =
+      state.web.currentIndex >= 0 && state.web.currentIndex < state.web.queue.length
+        ? state.web.queue[state.web.currentIndex]
+        : null;
+    const payload = {
+      type: "session_state",
+      sessionId: state.sessionId,
+      label: state.deviceLabel,
+      status: state.web.status,
+      trackTitle: cur?.title || null,
+      trackArtist: cur?.artist || null,
+      playlistName: state.web.currentPlaylistName || null,
+    };
+    const key = JSON.stringify(payload);
+    if (!force && key === lastReportedSessionKey) return;
+    lastReportedSessionKey = key;
+    try {
+      state.ws.send(key);
+    } catch {}
   }
 
   function cleanMusicTitle(str) {
@@ -161,8 +363,11 @@
         shuffle: Boolean(state.alsa.shuffle),
         repeat: state.alsa.repeat || "off",
         autoNonstop: state.alsa.autoNonstop !== false,
+        nonstopSource: state.alsa.nonstopSource || "playlists",
+        normalize: state.alsa.normalize !== false,
         currentPlaylistId: state.alsa.currentPlaylistId ?? null,
         currentPlaylistName: state.alsa.currentPlaylistName ?? null,
+        recovering: Boolean(state.alsa.recovering),
       };
     }
     const track =
@@ -181,8 +386,11 @@
       shuffle: state.web.shuffle,
       repeat: state.web.repeat,
       autoNonstop: state.web.autoNonstop,
+      nonstopSource: state.web.nonstopSource || "playlists",
+      normalize: false,
       currentPlaylistId: state.web.currentPlaylistId,
       currentPlaylistName: state.web.currentPlaylistName,
+      recovering: Boolean(state.web.retryTimer),
     };
   }
 
@@ -196,6 +404,20 @@
       : "Pilih lagu dari library Samba";
     $("#player-cover").innerHTML = track ? coverImgHtml(track.cover_key) : coverImgHtml(null);
 
+    const plBadge = $("#player-playlist-badge");
+    if (plBadge) {
+      if (p.recovering) {
+        plBadge.textContent = "↻ 24/7 Nonstop: Memulihkan pemutaran otomatis...";
+        plBadge.classList.remove("hidden");
+      } else if (p.currentPlaylistName) {
+        plBadge.textContent = `${p.autoNonstop ? "∞ " : ""}Playlist: ${p.currentPlaylistName}`;
+        plBadge.classList.remove("hidden");
+      } else {
+        plBadge.textContent = "";
+        plBadge.classList.add("hidden");
+      }
+    }
+
     const likeBtn = $("#btn-player-like");
     likeBtn.disabled = !track;
     likeBtn.classList.toggle("liked", Boolean(track?.is_liked));
@@ -204,16 +426,25 @@
     $("#icon-play").classList.toggle("hidden", isPlaying);
     $("#icon-pause").classList.toggle("hidden", !isPlaying);
 
+    const stopBtn = $("#btn-stop");
+    if (stopBtn) {
+      stopBtn.disabled = p.status === "stopped" && !track;
+    }
+
     $("#btn-shuffle").classList.toggle("active", p.shuffle);
     $("#btn-repeat").classList.toggle("active", p.repeat !== "off");
     $("#btn-repeat").title = `Repeat: ${p.repeat}`;
     $("#repeat-one-badge").classList.toggle("hidden", p.repeat !== "one");
     const nonstopBtn = $("#btn-nonstop");
     if (nonstopBtn) {
-      nonstopBtn.classList.toggle("active", Boolean(p.autoNonstop));
-      nonstopBtn.title = p.autoNonstop
-        ? "24/7 Nonstop AKTIF — otomatis putar random playlist saat antrean habis"
-        : "24/7 Nonstop NONAKTIF — berhenti saat antrean habis";
+      const overriddenByRepeat = Boolean(p.autoNonstop) && p.repeat !== "off";
+      nonstopBtn.classList.toggle("active", Boolean(p.autoNonstop) && !overriddenByRepeat);
+      nonstopBtn.classList.toggle("overridden", overriddenByRepeat);
+      nonstopBtn.title = !p.autoNonstop
+        ? "24/7 Nonstop NONAKTIF — berhenti saat antrean habis"
+        : overriddenByRepeat
+          ? `24/7 Nonstop aktif, tapi Repeat (${p.repeat}) sedang mengulang lagu/playlist saat ini. Matikan Repeat atau klik 24/7 untuk otomatis ganti random playlist.`
+          : "24/7 Nonstop AKTIF — otomatis putar random playlist saat playlist habis sampai Anda menekan Stop";
     }
 
     if (!state.isSeeking) {
@@ -229,20 +460,104 @@
     $("#icon-vol-on").classList.toggle("hidden", p.muted || p.volume === 0);
     $("#icon-vol-off").classList.toggle("hidden", !(p.muted || p.volume === 0));
 
-    // Output mode indicators
+    // Output & dual-session indicators
     const isAlsa = state.outputMode === "alsa";
+    const webTrack =
+      state.web.currentIndex >= 0 && state.web.currentIndex < state.web.queue.length
+        ? state.web.queue[state.web.currentIndex]
+        : null;
+    const alsaTrack = state.alsa.currentTrack;
+
     $("#btn-output-switcher").classList.toggle("alsa-active", isAlsa);
-    $("#output-switch-label").textContent = isAlsa ? "DietPi ALSA" : "Web";
+    $("#output-switch-label").textContent = isAlsa ? "DietPi ALSA" : state.deviceLabel;
     $("#topbar-output-pill").classList.toggle("alsa-active", isAlsa);
     $("#topbar-output-text").textContent = isAlsa
-      ? `Speaker ALSA (${state.alsa.device})`
-      : "Web Browser";
+      ? `ALSA (${state.alsa.device})`
+      : `${state.deviceLabel} (Web)`;
 
-    $("#opt-output-web").classList.toggle("active", !isAlsa);
-    $("#opt-output-alsa").classList.toggle("active", isAlsa);
-    $("#alsa-device-status").textContent = state.alsa.available
-      ? `Siap (${state.alsa.device}) — ${state.alsa.status}`
-      : state.alsa.error || "mpv belum terinstall di DietPi";
+    // Show background live session pill when the OTHER session is playing in parallel
+    const bgPill = $("#topbar-bg-session-pill");
+    const bgText = $("#topbar-bg-session-text");
+    if (bgPill && bgText) {
+      if (!isAlsa && state.alsa.status === "playing") {
+        bgPill.classList.remove("hidden");
+        bgText.textContent = state.alsa.autoNonstop ? "ALSA 24/7 ▶" : "ALSA ▶";
+        bgPill.title = `Speaker ALSA tetap jalan di latar belakang: ${alsaTrack?.title || "Playing"}${state.alsa.currentPlaylistName ? ` (${state.alsa.currentPlaylistName})` : ""}`;
+      } else if (isAlsa && state.web.status === "playing") {
+        bgPill.classList.remove("hidden");
+        bgText.textContent = `${state.deviceLabel} ▶`;
+        bgPill.title = `Session ${state.deviceLabel} tetap memutar: ${webTrack?.title || "Playing"}`;
+      } else {
+        bgPill.classList.add("hidden");
+      }
+    }
+
+    // Sessions popover cards
+    $("#session-card-web")?.classList.toggle("active", !isAlsa);
+    $("#session-card-alsa")?.classList.toggle("active", isAlsa);
+    $("#opt-output-web")?.classList.toggle("active", !isAlsa);
+    $("#opt-output-alsa")?.classList.toggle("active", isAlsa);
+
+    const webNameEl = $("#web-session-name");
+    if (webNameEl) webNameEl.textContent = `${state.deviceLabel} (Browser Ini)`;
+    const webTagEl = $("#web-session-tag");
+    if (webTagEl) {
+      webTagEl.textContent = state.web.status === "playing" ? "▶ Playing" : "Terpisah";
+      webTagEl.classList.toggle("live", state.web.status === "playing");
+    }
+    const webStatusEl = $("#web-session-status");
+    if (webStatusEl) {
+      webStatusEl.textContent = webTrack
+        ? `${state.web.status === "playing" ? "▶ " : state.web.status === "paused" ? "⏸ " : ""}${webTrack.title} — ${webTrack.artist}`
+        : "Putar lagu terpisah di HP / browser ini";
+    }
+    const webMini = $("#web-mini-controls");
+    if (webMini) {
+      webMini.classList.toggle("hidden", !webTrack);
+      const webToggleBtn = $("#mini-web-toggle");
+      if (webToggleBtn) webToggleBtn.textContent = state.web.status === "playing" ? "⏸" : "▶";
+    }
+
+    const alsaBadgeEl = $("#alsa-live-badge");
+    if (alsaBadgeEl) {
+      alsaBadgeEl.textContent =
+        state.alsa.status === "playing"
+          ? state.alsa.autoNonstop
+            ? "▶ 24/7 Live"
+            : "▶ Playing"
+          : state.alsa.autoNonstop
+            ? "24/7 Siap"
+            : "Server";
+    }
+    $("#alsa-device-status").textContent = !state.alsa.available
+      ? state.alsa.error || "mpv belum terinstall di DietPi"
+      : alsaTrack
+        ? `${state.alsa.status === "playing" ? "▶ " : state.alsa.status === "paused" ? "⏸ " : "■ "}${alsaTrack.title}${state.alsa.currentPlaylistName ? ` • ${state.alsa.currentPlaylistName}` : ""}`
+        : `Siap (${state.alsa.device}) — jalan 24/7 meski browser ditutup`;
+
+    const alsaToggleBtn = $("#mini-alsa-toggle");
+    if (alsaToggleBtn) alsaToggleBtn.textContent = state.alsa.status === "playing" ? "⏸" : "▶";
+    const alsaNonstopBtn = $("#mini-alsa-nonstop");
+    if (alsaNonstopBtn) alsaNonstopBtn.classList.toggle("active", state.alsa.autoNonstop !== false);
+    const alsaNormBtn = $("#mini-alsa-normalize");
+    if (alsaNormBtn) alsaNormBtn.classList.toggle("active", state.alsa.normalize !== false);
+    const alsaSrcSel = $("#mini-alsa-source");
+    if (alsaSrcSel) alsaSrcSel.value = state.alsa.nonstopSource || "playlists";
+    const syncFromAlsaBtn = $("#btn-sync-from-alsa");
+    if (syncFromAlsaBtn) syncFromAlsaBtn.classList.toggle("hidden", !alsaTrack);
+
+    const alsaVolSlider = $("#mini-alsa-volume");
+    const alsaVolLabel = $("#mini-alsa-vol-label");
+    const alsaMuteBtn = $("#mini-alsa-mute");
+    if (alsaVolSlider) alsaVolSlider.value = state.alsa.muted ? 0 : state.alsa.volume ?? 80;
+    if (alsaVolLabel) alsaVolLabel.textContent = state.alsa.muted ? "Mute" : `${state.alsa.volume ?? 80}%`;
+    if (alsaMuteBtn) alsaMuteBtn.textContent = state.alsa.muted || (state.alsa.volume ?? 80) === 0 ? "🔇" : "🔊";
+
+    renderOtherSessionsList();
+
+    // Sync Home source selector if currently visible
+    const homeSourceSel = $("#home-radio-source");
+    if (homeSourceSel) homeSourceSel.value = p.nonstopSource || "playlists";
 
     // Highlight active playing row in table
     const playingId = track ? String(track.id) : null;
@@ -254,7 +569,124 @@
       renderQueueDrawer();
     }
 
-    updateMediaSession(track, isPlaying);
+    if (!$("#now-playing-sheet").classList.contains("hidden")) {
+      renderNowPlayingSheet();
+    }
+
+    reportWebSessionToServer();
+    updateMediaSession(webTrack || track, state.web.status === "playing" || isPlaying);
+  }
+
+  function openNowPlaying() {
+    const sheet = $("#now-playing-sheet");
+    if (!sheet) return;
+    sheet.classList.remove("hidden");
+    sheet.setAttribute("aria-hidden", "false");
+    renderNowPlayingSheet();
+  }
+
+  function closeNowPlaying() {
+    const sheet = $("#now-playing-sheet");
+    if (!sheet) return;
+    sheet.classList.add("hidden");
+    sheet.setAttribute("aria-hidden", "true");
+  }
+
+  function renderNowPlayingSheet() {
+    const p = getActivePlayer();
+    const track = p.currentTrack;
+    const isAlsa = state.outputMode === "alsa";
+    const isPlaying = p.status === "playing";
+
+    const sessPill = $("#btn-np-session");
+    if (sessPill) sessPill.classList.toggle("alsa-active", isAlsa);
+    const sessText = $("#np-session-text");
+    if (sessText) {
+      sessText.textContent = isAlsa ? `DietPi ALSA (${state.alsa.device})` : `${state.deviceLabel} (Web)`;
+    }
+
+    const coverEl = $("#np-cover");
+    if (coverEl) coverEl.innerHTML = track ? coverImgHtml(track.cover_key) : coverImgHtml(null);
+
+    $("#np-title").textContent = track ? track.title : "Belum ada lagu diputar";
+    $("#np-artist").textContent = track
+      ? `${track.artist}${track.album ? " • " + track.album : ""}`
+      : "Pilih lagu dari library atau mulai Radio 24/7";
+
+    const badge = $("#np-playlist-badge");
+    if (badge) {
+      if (p.recovering) {
+        badge.textContent = "↻ 24/7 Nonstop: Memulihkan pemutaran...";
+        badge.classList.remove("hidden");
+      } else if (p.currentPlaylistName) {
+        badge.textContent = `${p.autoNonstop ? "∞ " : ""}${p.currentPlaylistName}`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.textContent = "";
+        badge.classList.add("hidden");
+      }
+    }
+
+    const likeBtn = $("#np-like");
+    if (likeBtn) {
+      likeBtn.disabled = !track;
+      likeBtn.classList.toggle("liked", Boolean(track?.is_liked));
+    }
+
+    $("#np-icon-play").classList.toggle("hidden", isPlaying);
+    $("#np-icon-pause").classList.toggle("hidden", !isPlaying);
+    $("#np-stop").disabled = p.status === "stopped" && !track;
+    $("#np-shuffle").classList.toggle("active", p.shuffle);
+    $("#np-repeat").classList.toggle("active", p.repeat !== "off");
+    $("#np-repeat-one-badge").classList.toggle("hidden", p.repeat !== "one");
+
+    const overridden = Boolean(p.autoNonstop) && p.repeat !== "off";
+    const npNonstop = $("#np-nonstop");
+    if (npNonstop) {
+      npNonstop.classList.toggle("active", Boolean(p.autoNonstop) && !overridden);
+      npNonstop.classList.toggle("overridden", overridden);
+    }
+
+    const npSource = $("#np-source-select");
+    if (npSource) npSource.value = p.nonstopSource || "playlists";
+
+    if (!state.isSeeking) {
+      const dur = p.duration || 0;
+      const pos = Math.min(p.position || 0, dur || p.position || 0);
+      $("#np-seek-slider").max = dur > 0 ? dur : 100;
+      $("#np-seek-slider").value = dur > 0 ? pos : 0;
+      $("#np-time-current").textContent = formatDuration(pos);
+      $("#np-time-duration").textContent = formatDuration(dur);
+    }
+
+    $("#np-volume-slider").value = p.muted ? 0 : p.volume;
+    $("#np-volume-label").textContent = p.muted ? "Mute" : `${Math.round(p.volume)}%`;
+    $("#np-mute").textContent = p.muted || p.volume === 0 ? "🔇" : "🔊";
+
+    const npNorm = $("#np-normalize");
+    if (npNorm) {
+      npNorm.classList.toggle("hidden", !isAlsa);
+      npNorm.classList.toggle("active", Boolean(p.normalize));
+    }
+  }
+
+  function renderOtherSessionsList() {
+    const wrap = $("#other-sessions-wrap");
+    const listEl = $("#other-sessions-list");
+    if (!wrap || !listEl) return;
+    const others = (state.otherSessions || []).filter((s) => s.sessionId !== state.sessionId);
+    if (others.length === 0) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    listEl.innerHTML = others
+      .map((s) => {
+        const icon = s.status === "playing" ? "▶" : s.status === "paused" ? "⏸" : "•";
+        const detail = s.trackTitle ? `${s.trackTitle}${s.trackArtist ? ` — ${s.trackArtist}` : ""}` : "Standby";
+        return `<div class="other-session-item">${icon} <strong>${escapeHtml(s.label)}</strong>: ${escapeHtml(detail)}</div>`;
+      })
+      .join("");
   }
 
   function updateMediaSession(track, isPlaying) {
@@ -278,113 +710,248 @@
     }
   }
 
-  // ==================== PLAYBACK ENGINE (DUAL: WEB + ALSA) ====================
-  async function playTracks(tracks, startIndex = 0, startPosition = 0, meta = {}) {
-    if (!tracks || tracks.length === 0) return;
-
-    if (state.outputMode === "alsa") {
-      if (!state.alsa.available) {
-        toast("mpv belum terinstall di DietPi. Beralih ke Web Browser...", "error");
-        await switchOutputMode("web", false);
-      } else {
-        try {
-          const trackIds = tracks.map((t) => t.id);
-          const res = await api("/api/alsa/play", {
-            method: "POST",
-            body: JSON.stringify({
-              trackIds,
-              startIndex,
-              startPosition,
-              playlistId: meta.playlistId ?? null,
-              playlistName: meta.playlistName ?? null,
-            }),
-          });
-          state.alsa = res;
-          renderPlayerBar();
-          return;
-        } catch (err) {
-          toast(`ALSA error: ${err.message}`, "error");
-          return;
-        }
-      }
+  // ==================== PLAYBACK ENGINE (INDEPENDENT PER-SESSION WEB + 24/7 ALSA) ====================
+  async function playAlsaTracks(tracks, startIndex = 0, startPosition = 0, meta = {}) {
+    if (!tracks || tracks.length === 0) return false;
+    if (!state.alsa.available) {
+      toast("mpv belum terinstall di DietPi.", "error");
+      return false;
     }
+    try {
+      const trackIds = tracks.map((t) => t.id);
+      const res = await api("/api/alsa/play", {
+        method: "POST",
+        body: JSON.stringify({
+          trackIds,
+          startIndex,
+          startPosition,
+          playlistId: meta.playlistId ?? null,
+          playlistName: meta.playlistName ?? null,
+        }),
+      });
+      state.alsa = res;
+      renderPlayerBar();
+      return true;
+    } catch (err) {
+      toast(`ALSA error: ${err.message}`, "error");
+      return false;
+    }
+  }
 
-    // Browser streaming mode
+  async function playWebTracks(tracks, startIndex = 0, startPosition = 0, meta = {}) {
+    if (!tracks || tracks.length === 0) return;
+    clearWebTimers();
+    state.web.userStopped = false;
     state.web.queue = tracks.slice();
     state.web.currentIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
     state.web.playedIndices = new Set([state.web.currentIndex]);
     state.web.consecutiveErrors = 0;
+    state.web.retryAttempt = 0;
     state.web.currentPlaylistId = meta.playlistId ?? null;
     state.web.currentPlaylistName = meta.playlistName ?? null;
+    state.web.currentSourceKey = meta.sourceKey ?? (meta.playlistId ? `pl:${meta.playlistId}` : null);
+    if (state.web.currentSourceKey) {
+      rememberWebSourceKey(state.web.currentSourceKey);
+    }
+    saveWebSessionState(true);
     await loadWebTrack(startPosition, true);
+  }
+
+  async function playTracks(tracks, startIndex = 0, startPosition = 0, meta = {}) {
+    if (!tracks || tracks.length === 0) return;
+    if (state.outputMode === "alsa") {
+      if (!state.alsa.available) {
+        toast("mpv belum terinstall di DietPi. Memutar di Web Browser...", "error");
+        await switchOutputMode("web");
+        await playWebTracks(tracks, startIndex, startPosition, meta);
+        return;
+      }
+      await playAlsaTracks(tracks, startIndex, startPosition, meta);
+      return;
+    }
+    await playWebTracks(tracks, startIndex, startPosition, meta);
+  }
+
+  function scheduleWebRecovery(reason) {
+    if (!state.web.autoNonstop || state.web.userStopped) return;
+    if (state.web.retryTimer) return;
+    const delayMs = Math.min(30000, 2000 * Math.pow(2, Math.min(state.web.retryAttempt, 4)));
+    state.web.retryAttempt++;
+    console.warn(`[Web 24/7] ${reason} — coba pulih dalam ${Math.round(delayMs / 1000)}s`);
+    state.web.retryTimer = setTimeout(async () => {
+      state.web.retryTimer = null;
+      if (!state.web.autoNonstop || state.web.userStopped) return;
+      if (state.web.consecutiveErrors >= 3 || state.web.queue.length === 0) {
+        await playWebRandomPlaylist();
+      } else {
+        await playWebNext();
+      }
+    }, delayMs);
+  }
+
+  async function playAlsaRandomPlaylist() {
+    if (!state.alsa.available) {
+      toast("Speaker ALSA belum tersedia (mpv belum terinstall)", "error");
+      return;
+    }
+    try {
+      const res = await api("/api/alsa/random-playlist", { method: "POST" });
+      state.alsa = res;
+      if (res.currentPlaylistName) {
+        toast(`∞ 24/7 Nonstop (ALSA): Memutar "${res.currentPlaylistName}"`, "success");
+      }
+      renderPlayerBar();
+    } catch (err) {
+      toast(`Gagal memulai random playlist ALSA: ${err.message}`, "error");
+    }
+  }
+
+  async function playWebRandomPlaylist() {
+    if (state.web.isTransitioning) return;
+    state.web.isTransitioning = true;
+    clearWebTimers();
+    state.web.userStopped = false;
+    try {
+      if (state.web.currentSourceKey) {
+        rememberWebSourceKey(state.web.currentSourceKey);
+      } else if (state.web.currentPlaylistId) {
+        rememberWebSourceKey(`pl:${state.web.currentPlaylistId}`);
+      }
+      const params = new URLSearchParams();
+      params.set("source", state.web.nonstopSource || "playlists");
+      if (state.web.recentSourceKeys.length > 0) {
+        params.set("excludeKeys", state.web.recentSourceKeys.join(","));
+      }
+      const picked = await api(`/api/playlists/random?${params.toString()}`);
+      if (!picked.tracks || picked.tracks.length === 0) {
+        state.web.status = "stopped";
+        renderPlayerBar();
+        toast("Belum ada lagu di library untuk diputar", "info");
+        return;
+      }
+      if (picked.cycleReset) {
+        state.web.recentSourceKeys = [];
+      }
+      if (picked.sourceKey) {
+        rememberWebSourceKey(picked.sourceKey);
+      }
+      const list = state.web.shuffle ? shuffleArray(picked.tracks) : picked.tracks;
+      const plName = picked.label || picked.playlist?.name || "Random Library Mix";
+      toast(`∞ 24/7 (${state.deviceLabel}): Memutar "${plName}"`, "success");
+      await playWebTracks(list, 0, 0, {
+        playlistId: picked.playlist?.id ?? null,
+        playlistName: plName,
+        sourceKey: picked.sourceKey ?? null,
+      });
+    } catch (err) {
+      toast(`Gagal memuat random playlist: ${err.message}`, "error");
+      scheduleWebRecovery("Failed fetching random playlist");
+    } finally {
+      state.web.isTransitioning = false;
+    }
   }
 
   async function playRandomPlaylist() {
     if (state.outputMode === "alsa") {
-      try {
-        const res = await api("/api/alsa/random-playlist", { method: "POST" });
-        state.alsa = res;
-        if (res.currentPlaylistName) {
-          toast(`∞ 24/7 Nonstop (ALSA): Memutar "${res.currentPlaylistName}"`, "success");
-        }
-        renderPlayerBar();
-      } catch (err) {
-        toast(`Gagal memulai random playlist: ${err.message}`, "error");
-      }
+      await playAlsaRandomPlaylist();
       return;
     }
+    await playWebRandomPlaylist();
+  }
 
+  async function alsaToggleNonstop() {
+    const next = !state.alsa.autoNonstop || state.alsa.repeat !== "off";
     try {
-      const ex = state.web.currentPlaylistId ? `?excludeId=${state.web.currentPlaylistId}` : "";
-      const picked = await api(`/api/playlists/random${ex}`);
-      if (!picked.tracks || picked.tracks.length === 0) {
-        state.web.status = "stopped";
-        renderPlayerBar();
-        return;
-      }
-      const list = state.web.shuffle
-        ? [...picked.tracks].sort(() => Math.random() - 0.5)
-        : picked.tracks;
-      const plName = picked.playlist?.name || "Random Library Mix";
-      toast(`∞ 24/7 Nonstop: Memutar playlist "${plName}"`, "success");
-      await playTracks(list, 0, 0, {
-        playlistId: picked.playlist?.id ?? null,
-        playlistName: plName,
+      const hadRepeat = state.alsa.repeat !== "off";
+      state.alsa = await api("/api/alsa/nonstop", {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
       });
+      toast(
+        next
+          ? hadRepeat
+            ? "∞ Mode 24/7 Nonstop AKTIF (ALSA) — Repeat dimatikan agar ganti playlist otomatis"
+            : "∞ Mode 24/7 Nonstop AKTIF (ALSA) — tetap jalan 24/7 meski browser ditutup"
+          : "Mode 24/7 Nonstop ALSA dimatikan",
+        "success"
+      );
+      renderPlayerBar();
     } catch (err) {
-      toast(`Gagal memuat random playlist: ${err.message}`, "error");
+      toast(err.message, "error");
     }
   }
 
   async function playerToggleNonstop() {
     if (state.outputMode === "alsa") {
-      const next = !state.alsa.autoNonstop;
-      try {
-        state.alsa = await api("/api/alsa/nonstop", {
-          method: "POST",
-          body: JSON.stringify({ enabled: next }),
-        });
-        toast(next ? "∞ Mode 24/7 Nonstop AKTIF (ALSA)" : "Mode 24/7 Nonstop dimatikan", "success");
-        renderPlayerBar();
-      } catch (err) {
-        toast(err.message, "error");
-      }
+      await alsaToggleNonstop();
       return;
     }
+
+    if (state.web.autoNonstop && state.web.repeat !== "off") {
+      state.web.repeat = "off";
+      saveWebSessionState(true);
+      toast("∞ Mode 24/7 Nonstop AKTIF — Repeat dimatikan agar otomatis ganti random playlist", "success");
+      renderPlayerBar();
+      return;
+    }
+
     state.web.autoNonstop = !state.web.autoNonstop;
     localStorage.setItem("sambafy_nonstop", String(state.web.autoNonstop));
-    toast(
-      state.web.autoNonstop
-        ? "∞ Mode 24/7 Nonstop AKTIF — otomatis lanjut ke random playlist"
-        : "Mode 24/7 Nonstop dimatikan",
-      "success"
-    );
+    if (state.web.autoNonstop && state.web.repeat !== "off") {
+      state.web.repeat = "off";
+      toast("∞ Mode 24/7 Nonstop AKTIF — Repeat dimatikan agar otomatis ganti random playlist", "success");
+    } else {
+      toast(
+        state.web.autoNonstop
+          ? `∞ Mode 24/7 Nonstop AKTIF (${state.deviceLabel}) — otomatis lanjut ke random playlist`
+          : `Mode 24/7 Nonstop (${state.deviceLabel}) dimatikan`,
+        "success"
+      );
+    }
+    saveWebSessionState(true);
+    syncWakeLock(state.web.status === "playing");
     renderPlayerBar();
+  }
+
+  async function alsaStop() {
+    try {
+      state.alsa = await api("/api/alsa/stop", { method: "POST" });
+      toast("Playback ALSA dihentikan", "info");
+      renderPlayerBar();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function stopWeb() {
+    clearWebTimers();
+    state.web.userStopped = true;
+    state.web.consecutiveErrors = 0;
+    state.web.retryAttempt = 0;
+    audioEl.pause();
+    try {
+      audioEl.currentTime = 0;
+    } catch {}
+    state.web.position = 0;
+    state.web.status = "stopped";
+    syncWakeLock(false);
+    saveWebSessionState(true);
+    toast(`Playback ${state.deviceLabel} dihentikan`, "info");
+    renderPlayerBar();
+  }
+
+  async function playerStop() {
+    if (state.outputMode === "alsa") {
+      await alsaStop();
+      return;
+    }
+    stopWeb();
   }
 
   async function loadWebTrack(startPosition = 0, autoPlay = true) {
     const track = state.web.queue[state.web.currentIndex];
     if (!track) return;
+    clearWebTimers();
     state.web.position = startPosition;
     state.web.duration = track.duration || 0;
     audioEl.src = `/api/stream/${track.id}`;
@@ -393,65 +960,98 @@
       try {
         await audioEl.play();
         state.web.status = "playing";
+        state.web.consecutiveErrors = 0;
+        state.web.retryAttempt = 0;
+        syncWakeLock(true);
+        saveWebSessionState(true);
         api(`/api/tracks/${track.id}/played`, {
           method: "POST",
           body: JSON.stringify({ outputMode: "web" }),
         }).catch(() => {});
       } catch (err) {
-        state.web.status = "paused";
-        toast("Klik tombol Play untuk memulai audio di browser", "info");
+        if (err && err.name === "NotAllowedError") {
+          state.web.status = "paused";
+          syncWakeLock(false);
+          toast("Klik tombol Play untuk memulai audio di browser", "info");
+        } else if (state.web.autoNonstop && !state.web.userStopped) {
+          state.web.consecutiveErrors++;
+          scheduleWebRecovery(`audio.play failed (${err?.message || "unknown"})`);
+        } else {
+          state.web.status = "paused";
+          syncWakeLock(false);
+        }
       }
     } else {
       state.web.status = "paused";
+      syncWakeLock(false);
+    }
+    renderPlayerBar();
+  }
+
+  async function alsaTogglePlayPause() {
+    try {
+      state.alsa = await api("/api/alsa/toggle", { method: "POST" });
+      renderPlayerBar();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function toggleWebPlayPause() {
+    if (state.web.queue.length === 0) {
+      if (state.currentViewTracks.length > 0) {
+        await playWebTracks(state.currentViewTracks, 0);
+      } else if (state.web.autoNonstop) {
+        await playWebRandomPlaylist();
+      }
+      return;
+    }
+
+    if (audioEl.paused) {
+      state.web.userStopped = false;
+      if (!audioEl.src) {
+        await loadWebTrack(state.web.position || 0, true);
+      } else {
+        await audioEl.play().catch(() => {});
+        state.web.status = "playing";
+        syncWakeLock(true);
+        saveWebSessionState(true);
+      }
+    } else {
+      clearWebTimers();
+      state.web.userStopped = true;
+      audioEl.pause();
+      state.web.status = "paused";
+      syncWakeLock(false);
+      saveWebSessionState(true);
     }
     renderPlayerBar();
   }
 
   async function playerTogglePlay() {
     if (state.outputMode === "alsa") {
-      try {
-        state.alsa = await api("/api/alsa/toggle", { method: "POST" });
-        renderPlayerBar();
-      } catch (err) {
-        toast(err.message, "error");
-      }
+      await alsaTogglePlayPause();
       return;
     }
-
-    if (state.web.queue.length === 0) {
-      if (state.currentViewTracks.length > 0) {
-        await playTracks(state.currentViewTracks, 0);
-      }
-      return;
-    }
-
-    if (audioEl.paused) {
-      if (!audioEl.src) {
-        await loadWebTrack(0, true);
-      } else {
-        await audioEl.play().catch(() => {});
-        state.web.status = "playing";
-      }
-    } else {
-      audioEl.pause();
-      state.web.status = "paused";
-    }
-    renderPlayerBar();
+    await toggleWebPlayPause();
   }
 
-  async function playerNext() {
-    if (state.outputMode === "alsa") {
-      try {
-        state.alsa = await api("/api/alsa/next", { method: "POST" });
-        renderPlayerBar();
-      } catch (err) {
-        toast(err.message, "error");
-      }
+  async function alsaNext() {
+    try {
+      state.alsa = await api("/api/alsa/next", { method: "POST" });
+      renderPlayerBar();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function playWebNext() {
+    const q = state.web.queue;
+    if (q.length === 0) {
+      if (state.web.autoNonstop) await playWebRandomPlaylist();
       return;
     }
-
-    const q = state.web.queue;
-    if (q.length === 0) return;
+    state.web.userStopped = false;
     if (state.web.shuffle && q.length > 1) {
       state.web.playedIndices.add(state.web.currentIndex);
       const unplayed = [];
@@ -460,11 +1060,12 @@
       }
       if (unplayed.length > 0) {
         state.web.currentIndex = unplayed[Math.floor(Math.random() * unplayed.length)];
+        state.web.playedIndices.add(state.web.currentIndex);
         await loadWebTrack(0, true);
         return;
       }
       if (state.web.autoNonstop && state.web.repeat !== "all") {
-        await playRandomPlaylist();
+        await playWebRandomPlaylist();
         return;
       }
       state.web.playedIndices.clear();
@@ -478,13 +1079,21 @@
     } else if (state.web.repeat === "all") {
       state.web.currentIndex = 0;
     } else if (state.web.autoNonstop) {
-      await playRandomPlaylist();
+      await playWebRandomPlaylist();
       return;
     } else {
       state.web.currentIndex = 0;
     }
     state.web.playedIndices.add(state.web.currentIndex);
     await loadWebTrack(0, true);
+  }
+
+  async function playerNext() {
+    if (state.outputMode === "alsa") {
+      await alsaNext();
+      return;
+    }
+    await playWebNext();
   }
 
   async function playerPrev() {
@@ -525,13 +1134,28 @@
     renderPlayerBar();
   }
 
+  async function alsaSetVolume(vol) {
+    const v = Math.max(0, Math.min(100, Number(vol)));
+    state.alsa.volume = v;
+    state.alsa.muted = v === 0;
+    renderPlayerBar();
+    api("/api/alsa/volume", { method: "POST", body: JSON.stringify({ volume: v }) }).catch(() => {});
+  }
+
+  async function alsaToggleMute() {
+    const next = !state.alsa.muted;
+    try {
+      state.alsa = await api("/api/alsa/mute", { method: "POST", body: JSON.stringify({ muted: next }) });
+      renderPlayerBar();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
   async function playerSetVolume(vol) {
     const v = Math.max(0, Math.min(100, Number(vol)));
     if (state.outputMode === "alsa") {
-      state.alsa.volume = v;
-      state.alsa.muted = v === 0;
-      renderPlayerBar();
-      api("/api/alsa/volume", { method: "POST", body: JSON.stringify({ volume: v }) }).catch(() => {});
+      await alsaSetVolume(v);
       return;
     }
     state.web.volume = v;
@@ -539,18 +1163,18 @@
     audioEl.volume = v / 100;
     audioEl.muted = false;
     localStorage.setItem("sambafy_vol", String(v));
+    saveWebSessionState(true);
     renderPlayerBar();
   }
 
   async function playerToggleMute() {
     if (state.outputMode === "alsa") {
-      const next = !state.alsa.muted;
-      state.alsa = await api("/api/alsa/mute", { method: "POST", body: JSON.stringify({ muted: next }) });
-      renderPlayerBar();
+      await alsaToggleMute();
       return;
     }
     state.web.muted = !state.web.muted;
     audioEl.muted = state.web.muted;
+    saveWebSessionState(true);
     renderPlayerBar();
   }
 
@@ -564,6 +1188,7 @@
       return;
     }
     state.web.shuffle = !state.web.shuffle;
+    saveWebSessionState(true);
     renderPlayerBar();
   }
 
@@ -577,7 +1202,65 @@
       return;
     }
     state.web.repeat = next;
+    saveWebSessionState(true);
     renderPlayerBar();
+  }
+
+  async function alsaSetNonstopSource(source) {
+    try {
+      state.alsa = await api("/api/alsa/nonstop-source", {
+        method: "POST",
+        body: JSON.stringify({ source }),
+      });
+      const labels = {
+        playlists: "Custom Playlists",
+        folders: "Samba Folders",
+        liked: "Liked Songs",
+        all: "Semua Lagu",
+      };
+      toast(`Sumber Radio 24/7 ALSA: ${labels[source] || source}`, "success");
+      renderPlayerBar();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function setNonstopSource(source) {
+    if (state.outputMode === "alsa") {
+      await alsaSetNonstopSource(source);
+      return;
+    }
+    state.web.nonstopSource = source;
+    state.web.recentSourceKeys = [];
+    localStorage.setItem("sambafy_nonstop_source", source);
+    saveWebSessionState(true);
+    const labels = {
+      playlists: "Custom Playlists",
+      folders: "Samba Folders",
+      liked: "Liked Songs",
+      all: "Semua Lagu",
+    };
+    toast(`Sumber Radio 24/7 (${state.deviceLabel}): ${labels[source] || source}`, "success");
+    renderPlayerBar();
+  }
+
+  async function alsaToggleNormalize() {
+    const next = !(state.alsa.normalize !== false);
+    try {
+      state.alsa = await api("/api/alsa/normalize", {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      });
+      toast(
+        next
+          ? "⚖ Auto-Level Volume (ALSA) AKTIF — volume antar lagu diseimbangkan otomatis"
+          : "Auto-Level Volume (ALSA) dimatikan",
+        "success"
+      );
+      renderPlayerBar();
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
 
   async function addToQueue(track) {
@@ -595,7 +1278,8 @@
       return;
     }
     state.web.queue.push(track);
-    toast(`Ditambahkan ke antrean: ${track.title}`, "success");
+    saveWebSessionState(true);
+    toast(`Ditambahkan ke antrean ${state.deviceLabel}: ${track.title}`, "success");
     if (state.web.currentIndex === -1) {
       state.web.currentIndex = 0;
       await loadWebTrack(0, true);
@@ -604,8 +1288,98 @@
     }
   }
 
-  // Seamless handoff between Browser & DietPi ALSA Speaker!
-  async function switchOutputMode(newMode, handoff = true) {
+  async function playNextInQueue(track) {
+    if (state.outputMode === "alsa") {
+      try {
+        state.alsa = await api("/api/alsa/queue/next", {
+          method: "POST",
+          body: JSON.stringify({ trackId: track.id }),
+        });
+        toast(`Diputar berikutnya di ALSA: ${track.title}`, "success");
+        renderPlayerBar();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      return;
+    }
+    if (state.web.queue.length === 0 || state.web.currentIndex < 0) {
+      await playWebTracks([track], 0);
+      return;
+    }
+    const insertIdx = Math.min(state.web.currentIndex + 1, state.web.queue.length);
+    state.web.queue.splice(insertIdx, 0, track);
+    const rebuilt = new Set();
+    for (const p of state.web.playedIndices) {
+      rebuilt.add(p >= insertIdx ? p + 1 : p);
+    }
+    state.web.playedIndices = rebuilt;
+    saveWebSessionState(true);
+    toast(`Diputar berikutnya (${state.deviceLabel}): ${track.title}`, "success");
+    renderPlayerBar();
+  }
+
+  async function removeFromQueueAt(index) {
+    if (state.outputMode === "alsa") {
+      try {
+        state.alsa = await api(`/api/alsa/queue/${index}`, { method: "DELETE" });
+        renderPlayerBar();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      return;
+    }
+    if (index < 0 || index >= state.web.queue.length) return;
+    const wasCurrent = index === state.web.currentIndex;
+    const wasPlaying = state.web.status === "playing";
+    state.web.queue.splice(index, 1);
+    const rebuilt = new Set();
+    for (const p of state.web.playedIndices) {
+      if (p < index) rebuilt.add(p);
+      else if (p > index) rebuilt.add(p - 1);
+    }
+    state.web.playedIndices = rebuilt;
+    if (state.web.queue.length === 0) {
+      state.web.currentIndex = -1;
+      stopWeb();
+      return;
+    }
+    if (wasCurrent) {
+      state.web.currentIndex = Math.min(state.web.currentIndex, state.web.queue.length - 1);
+      if (wasPlaying) await loadWebTrack(0, true);
+    } else if (index < state.web.currentIndex) {
+      state.web.currentIndex--;
+    }
+    saveWebSessionState(true);
+    renderPlayerBar();
+  }
+
+  async function clearUpcomingQueue() {
+    if (state.outputMode === "alsa") {
+      try {
+        state.alsa = await api("/api/alsa/queue/clear", {
+          method: "POST",
+          body: JSON.stringify({ keepCurrent: true }),
+        });
+        toast("Antrean berikutnya (ALSA) dikosongkan", "info");
+        renderPlayerBar();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      return;
+    }
+    if (state.web.currentIndex >= 0 && state.web.currentIndex < state.web.queue.length) {
+      const cur = state.web.queue[state.web.currentIndex];
+      state.web.queue = [cur];
+      state.web.currentIndex = 0;
+      state.web.playedIndices = new Set([0]);
+      saveWebSessionState(true);
+      toast(`Antrean berikutnya (${state.deviceLabel}) dikosongkan`, "info");
+      renderPlayerBar();
+    }
+  }
+
+  // Independent per-session switching: NEVER stops or overwrites the other session!
+  async function switchOutputMode(newMode) {
     if (newMode === state.outputMode) return;
 
     if (newMode === "alsa" && !state.alsa.available) {
@@ -613,94 +1387,126 @@
       return;
     }
 
+    state.outputMode = newMode;
+    sessionStorage.setItem("sambafy_output_tab", newMode);
+    localStorage.setItem("sambafy_output", newMode);
+
     if (newMode === "alsa") {
-      const wasPlaying = state.web.status === "playing";
-      const webQueue = state.web.queue.slice();
-      const webIdx = state.web.currentIndex;
-      const webPos = audioEl.currentTime || state.web.position || 0;
-
-      // Pause browser audio
-      audioEl.pause();
-      state.web.status = "paused";
-      state.outputMode = "alsa";
-      localStorage.setItem("sambafy_output", "alsa");
-
-      if (handoff && wasPlaying && webQueue.length > 0 && webIdx >= 0) {
-        try {
-          state.alsa = await api("/api/alsa/play", {
-            method: "POST",
-            body: JSON.stringify({
-              trackIds: webQueue.map((t) => t.id),
-              startIndex: webIdx,
-              startPosition: webPos,
-            }),
-          });
-          toast("Output dipindah ke Speaker DietPi (ALSA)", "success");
-        } catch (err) {
-          toast(`Gagal pindah ke ALSA: ${err.message}`, "error");
-        }
-      } else {
-        toast("Mode output: Speaker DietPi (ALSA)", "success");
-      }
+      toast(
+        state.web.status === "playing"
+          ? `Remote Speaker ALSA — lagu di ${state.deviceLabel} tetap jalan terpisah`
+          : "Kontrol aktif: DietPi Speaker (ALSA 24/7)",
+        "success"
+      );
     } else {
-      const alsaPlaying = state.alsa.status === "playing";
-      const alsaQueue = (state.alsa.queue || []).slice();
-      const alsaIdx = state.alsa.currentIndex ?? -1;
-      const alsaPos = state.alsa.position || 0;
-
-      if (alsaPlaying) {
-        api("/api/alsa/pause", { method: "POST" }).catch(() => {});
-      }
-      state.outputMode = "web";
-      localStorage.setItem("sambafy_output", "web");
-
-      if (handoff && alsaPlaying && alsaQueue.length > 0 && alsaIdx >= 0) {
-        state.web.queue = alsaQueue;
-        state.web.currentIndex = alsaIdx;
-        await loadWebTrack(alsaPos, true);
-        toast("Output dipindah ke Web Browser", "success");
-      } else {
-        toast("Mode output: Web Browser", "success");
-      }
+      toast(
+        state.alsa.status === "playing"
+          ? `Mode ${state.deviceLabel} (Terpisah) — Speaker ALSA tetap jalan 24/7`
+          : `Kontrol aktif: ${state.deviceLabel} (Session Browser Ini)`,
+        "success"
+      );
     }
 
     renderPlayerBar();
   }
 
-  // HTML5 Audio Events
+  // Explicit optional Cast: Web -> ALSA
+  async function castWebToAlsa() {
+    if (!state.alsa.available) {
+      toast(state.alsa.error || "Speaker ALSA belum tersedia", "error");
+      return;
+    }
+    if (state.web.queue.length === 0 || state.web.currentIndex < 0) {
+      toast("Belum ada lagu di session browser ini", "info");
+      return;
+    }
+    const ok = await playAlsaTracks(
+      state.web.queue,
+      state.web.currentIndex,
+      audioEl.currentTime || state.web.position || 0,
+      {
+        playlistId: state.web.currentPlaylistId,
+        playlistName: state.web.currentPlaylistName,
+      }
+    );
+    if (ok) {
+      toast("Lagu dari HP/browser dikirim ke Speaker ALSA!", "success");
+    }
+  }
+
+  // Explicit optional Sync: ALSA -> Web (WITHOUT pausing ALSA!)
+  async function syncAlsaToWeb() {
+    const alsaQueue = (state.alsa.queue || []).slice();
+    const alsaIdx = state.alsa.currentIndex ?? -1;
+    if (alsaQueue.length === 0 || alsaIdx < 0) {
+      toast("Speaker ALSA belum memutar lagu", "info");
+      return;
+    }
+    await switchOutputMode("web");
+    await playWebTracks(alsaQueue, alsaIdx, state.alsa.position || 0, {
+      playlistId: state.alsa.currentPlaylistId ?? null,
+      playlistName: state.alsa.currentPlaylistName ?? null,
+    });
+    toast(`Ikut memutar lagu ALSA di ${state.deviceLabel} (ALSA tetap berjalan)`, "success");
+  }
+
+  // HTML5 Audio Events (ALWAYS runs for local Web session, even while viewing ALSA remote!)
   audioEl.addEventListener("timeupdate", () => {
     state.web.position = audioEl.currentTime || 0;
     if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
       state.web.duration = audioEl.duration;
     }
+    saveWebSessionState(false);
     if (state.outputMode === "web") renderPlayerBar();
   });
 
   audioEl.addEventListener("loadedmetadata", () => {
     state.web.consecutiveErrors = 0;
+    state.web.retryAttempt = 0;
     if (Number.isFinite(audioEl.duration)) {
       state.web.duration = audioEl.duration;
       if (state.outputMode === "web") renderPlayerBar();
     }
   });
 
+  audioEl.addEventListener("playing", () => {
+    if (state.web.stallTimer) {
+      clearTimeout(state.web.stallTimer);
+      state.web.stallTimer = null;
+    }
+    state.web.consecutiveErrors = 0;
+    state.web.retryAttempt = 0;
+  });
+
+  audioEl.addEventListener("stalled", () => {
+    if (!state.web.autoNonstop || state.web.userStopped) return;
+    if (state.web.stallTimer) return;
+    state.web.stallTimer = setTimeout(() => {
+      state.web.stallTimer = null;
+      if (state.web.autoNonstop && !state.web.userStopped && !audioEl.paused) {
+        state.web.consecutiveErrors++;
+        scheduleWebRecovery("Audio stream stalled");
+      }
+    }, 15000);
+  });
+
   audioEl.addEventListener("error", () => {
-    if (state.outputMode !== "web" || state.web.status !== "playing") return;
+    if (state.web.userStopped) return;
     state.web.consecutiveErrors++;
-    if (state.web.autoNonstop && state.web.consecutiveErrors <= 5) {
-      setTimeout(() => playerNext(), 800);
+    if (state.web.autoNonstop) {
+      scheduleWebRecovery("Audio playback error");
     }
   });
 
   audioEl.addEventListener("ended", async () => {
-    if (state.outputMode !== "web") return;
+    if (state.web.userStopped) return;
     if (state.web.repeat === "one") {
       audioEl.currentTime = 0;
       await audioEl.play().catch(() => {});
       return;
     }
     if (state.web.shuffle && state.web.queue.length > 1) {
-      await playerNext();
+      await playWebNext();
       return;
     }
     if (state.web.currentIndex + 1 < state.web.queue.length) {
@@ -712,10 +1518,30 @@
       state.web.playedIndices = new Set([0]);
       await loadWebTrack(0, true);
     } else if (state.web.autoNonstop) {
-      await playRandomPlaylist();
+      await playWebRandomPlaylist();
     } else {
       state.web.status = "stopped";
+      state.web.userStopped = true;
+      syncWakeLock(false);
+      saveWebSessionState(true);
       renderPlayerBar();
+    }
+  });
+
+  window.addEventListener("online", () => {
+    if (state.web.autoNonstop && !state.web.userStopped && audioEl.paused) {
+      toast(`Koneksi kembali pulih — melanjutkan session ${state.deviceLabel}...`, "info");
+      if (state.web.queue.length > 0) {
+        void loadWebTrack(state.web.position || 0, true);
+      } else {
+        void playWebRandomPlaylist();
+      }
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.web.status === "playing") {
+      syncWakeLock(true);
     }
   });
 
@@ -725,12 +1551,19 @@
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     state.ws = ws;
 
+    ws.onopen = () => {
+      reportWebSessionToServer(true);
+    };
+
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "alsa_state") {
           state.alsa = msg.data;
           renderPlayerBar();
+        } else if (msg.type === "sessions_update") {
+          state.otherSessions = Array.isArray(msg.data) ? msg.data : [];
+          renderOtherSessionsList();
         } else if (msg.type === "library_updated") {
           refreshHealth();
           refreshPlaylists();
@@ -1038,12 +1871,19 @@
       </div>`
         : "";
 
+    const activeSrc = getActivePlayer().nonstopSource || "playlists";
     container.innerHTML = `
       ${missingBanner}
       <div class="section-heading">
         <h2>${greetingText()}</h2>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <button id="btn-home-radio" class="btn-primary" style="padding:7px 15px;font-size:12.5px">🎲 Radio 24/7 Nonstop</button>
+          <select id="home-radio-source" class="compact-select" title="Pilih sumber lagu untuk Radio 24/7">
+            <option value="playlists" ${activeSrc === "playlists" ? "selected" : ""}>Sumber: Playlists</option>
+            <option value="folders" ${activeSrc === "folders" ? "selected" : ""}>Sumber: Folders</option>
+            <option value="liked" ${activeSrc === "liked" ? "selected" : ""}>Sumber: Liked</option>
+            <option value="all" ${activeSrc === "all" ? "selected" : ""}>Sumber: Semua Lagu</option>
+          </select>
           <span style="color:var(--text-secondary);font-size:13px">${data.stats.total_tracks} lagu • ${formatTotalDuration(data.stats.total_duration)} • ${formatBytes(data.stats.total_size)}</span>
         </div>
       </div>
@@ -1088,6 +1928,7 @@
     };
 
     $("#btn-home-radio", container)?.addEventListener("click", () => playRandomPlaylist());
+    $("#home-radio-source", container)?.addEventListener("change", (e) => setNonstopSource(e.target.value));
 
     $$("[data-quick]", container).forEach((el) => {
       el.addEventListener("click", () => {
@@ -1129,7 +1970,7 @@
       return;
     }
     let list = res.tracks;
-    if (shuffle) list = [...list].sort(() => Math.random() - 0.5);
+    if (shuffle) list = shuffleArray(list);
     await playTracks(list, 0);
   }
 
@@ -1171,7 +2012,7 @@
       <div class="action-bar">
         <button id="btn-play-all" class="btn-primary">▶ Play All</button>
         <button id="btn-shuffle-all" class="btn-secondary">🔀 Shuffle</button>
-        <select id="songs-sort" class="select-input" style="width:auto;margin-left:auto">
+        <select id="songs-sort" class="select-input songs-sort-select">
           <option value="artist" ${state.sort === "artist" ? "selected" : ""}>Urutkan: Artis & Album</option>
           <option value="title" ${state.sort === "title" ? "selected" : ""}>Urutkan: Judul A-Z</option>
           <option value="recent" ${state.sort === "recent" ? "selected" : ""}>Urutkan: Terbaru</option>
@@ -1186,8 +2027,7 @@
     bindTrackTableEvents(container, res.tracks);
     $("#btn-play-all", container)?.addEventListener("click", () => playTracks(res.tracks, 0));
     $("#btn-shuffle-all", container)?.addEventListener("click", () => {
-      const shuffled = [...res.tracks].sort(() => Math.random() - 0.5);
-      playTracks(shuffled, 0);
+      playTracks(shuffleArray(res.tracks), 0);
     });
     $("#songs-sort", container)?.addEventListener("change", (e) => {
       state.sort = e.target.value;
@@ -1309,7 +2149,7 @@
     bindTrackTableEvents(container, res.tracks);
     $("#btn-play-liked", container)?.addEventListener("click", () => playTracks(res.tracks, 0));
     $("#btn-shuffle-liked", container)?.addEventListener("click", () => {
-      playTracks([...res.tracks].sort(() => Math.random() - 0.5), 0);
+      playTracks(shuffleArray(res.tracks), 0);
     });
   }
 
@@ -1445,7 +2285,7 @@
     );
     $("#btn-add-tracks-pl", container)?.addEventListener("click", () => openAddTracksToPlaylistModal(pl));
     $("#btn-shuffle-pl", container)?.addEventListener("click", () => {
-      playTracks([...pl.tracks].sort(() => Math.random() - 0.5), 0, 0, {
+      playTracks(shuffleArray(pl.tracks), 0, 0, {
         playlistId: pl.id,
         playlistName: pl.name,
       });
@@ -1618,6 +2458,25 @@
   function renderDownloadJobsList() {
     const host = $("#dl-jobs-list");
     if (!host) return;
+
+    const activeCount = state.downloadJobs.filter((j) =>
+      ["queued", "downloading", "converting", "indexing"].includes(j.status)
+    ).length;
+    const doneCount = state.downloadJobs.filter((j) => j.status === "completed").length;
+    const failCount = state.downloadJobs.filter((j) => j.status === "failed").length;
+
+    const statsEl = $("#dl-jobs-stats");
+    if (statsEl) {
+      statsEl.textContent =
+        state.downloadJobs.length > 0
+          ? `Aktif: ${activeCount} • Selesai: ${doneCount}${failCount ? ` • Gagal: ${failCount}` : ""}`
+          : "";
+    }
+    const cancelAllBtn = $("#btn-dl-cancel-all");
+    if (cancelAllBtn) cancelAllBtn.classList.toggle("hidden", activeCount === 0);
+    const clearDoneBtn = $("#btn-dl-clear-done");
+    if (clearDoneBtn) clearDoneBtn.classList.toggle("hidden", doneCount + failCount === 0 && state.downloadJobs.every((j) => j.status !== "cancelled"));
+
     if (!state.downloadJobs || state.downloadJobs.length === 0) {
       host.innerHTML = `<div class="empty-state" style="padding:36px 16px"><p>Belum ada riwayat download YouTube di sesi ini.</p></div>`;
       return;
@@ -1632,10 +2491,11 @@
           <div class="dl-job-card" data-job-id="${escapeHtml(job.id)}">
             <div class="dl-job-top">
               <div class="dl-job-info">
-                <div class="dl-job-title">${escapeHtml(job.title)}</div>
+                <div class="dl-job-title">${job.isSearchQuery ? "🔎 " : ""}${escapeHtml(job.title)}</div>
                 <div class="dl-job-sub">
                   ${job.artist ? `${escapeHtml(job.artist)} • ` : ""}
                   Folder: <strong>${escapeHtml(job.folder || "/")}</strong> • ${escapeHtml(job.format.toUpperCase())}
+                  ${job.categoryLabel ? `<span class="dl-cat-pill">✨ ${escapeHtml(job.categoryLabel)}</span>` : ""}
                 </div>
               </div>
               <div class="dl-job-actions">
@@ -1687,6 +2547,10 @@
     updateDownloadBadge();
 
     const defaultFolder = initialFolder || "YouTube";
+    const playlistOptionsHtml = `
+      <option value="">Otomatis sesuai kategori saja</option>
+      ${state.playlists.map((p) => `<option value="${p.id}">+ ${escapeHtml(p.name)} (${p.track_count || 0})</option>`).join("")}
+    `;
     const missingBanner = !statusRes.available
       ? `
         <div class="notice-banner">
@@ -1699,7 +2563,7 @@
     container.innerHTML = `
       <div class="dl-panel">
         <div class="section-heading">
-          <h2>Download Musik dari YouTube</h2>
+          <h2>Download &amp; Bulk Import Musik</h2>
         </div>
 
         <div class="dl-tool-pills">
@@ -1710,11 +2574,81 @@
         ${missingBanner}
 
         <div class="dl-card">
-          <form id="yt-download-form">
+          <div class="dl-tabs">
+            <button type="button" id="tab-dl-bulk" class="dl-tab-btn active">📦 Bulk / Banyak Lagu</button>
+            <button type="button" id="tab-dl-single" class="dl-tab-btn">🎵 Single Link + Cek Info</button>
+          </div>
+
+          <!-- BULK DOWNLOAD FORM -->
+          <form id="yt-batch-form">
             <div class="form-field" style="margin-top:0">
-              <label for="yt-url-input">Link YouTube / YouTube Music (Video atau Playlist)</label>
+              <label for="yt-batch-input">Paste Banyak Link YouTube, Link Playlist, ATAU Daftar Judul Lagu (1 baris = 1 item)</label>
+              <textarea
+                id="yt-batch-input"
+                class="text-input dl-batch-textarea"
+                placeholder="Contoh (boleh campur link playlist, link video, dan judul lagu):&#10;https://www.youtube.com/playlist?list=...&#10;https://www.youtube.com/watch?v=...&#10;Sheila On 7 - Dan&#10;Tulus - Hati-Hati di Jalan&#10;Denny Caknan - Cundamani"
+              ></textarea>
+              <div class="dl-batch-hint">
+                <span>Link playlist otomatis mengunduh semua isinya • Judul teks otomatis dicari di YouTube</span>
+                <span id="yt-batch-count" class="dl-count-badge">0 item</span>
+              </div>
+            </div>
+
+            <div class="dl-options-grid">
+              <div class="form-field" style="margin-top:0">
+                <label for="yt-batch-playlist">Juga Masukkan ke Playlist</label>
+                <select id="yt-batch-playlist" class="select-input">
+                  ${playlistOptionsHtml}
+                </select>
+              </div>
+
+              <div class="form-field" style="margin-top:0">
+                <label for="yt-batch-format">Format Audio</label>
+                <select id="yt-batch-format" class="select-input">
+                  <option value="mp3" selected>MP3 (Paling Kompatibel)</option>
+                  <option value="m4a">M4A / AAC</option>
+                  <option value="opus">OPUS (Ukuran Kecil)</option>
+                  <option value="flac">FLAC (Lossless)</option>
+                </select>
+              </div>
+
+              <div class="form-field" style="margin-top:0">
+                <label for="yt-batch-quality">Kualitas Audio</label>
+                <select id="yt-batch-quality" class="select-input">
+                  <option value="0" selected>Terbaik (~320 kbps)</option>
+                  <option value="192K">Tinggi (192 kbps)</option>
+                  <option value="128K">Hemat (128 kbps)</option>
+                </select>
+              </div>
+
+              <div class="form-field" style="margin-top:0">
+                <label for="yt-batch-folder">Folder Default (jika Auto-Kategori off)</label>
+                <input id="yt-batch-folder" class="text-input" list="yt-folder-list" value="${escapeHtml(defaultFolder)}" placeholder="Contoh: YouTube" />
+              </div>
+            </div>
+
+            <label class="dl-checkbox-row">
+              <input id="yt-batch-autocat" type="checkbox" checked />
+              <span>✨ <strong>Auto-Kategorisasi &amp; Rapikan</strong> — otomatis bersihkan nama file/judul, pindah ke folder kategori (Pop, Dangdut, Barat, Indie, Old, dll.), &amp; masukkan ke Custom Playlist kategori</span>
+            </label>
+
+            <label class="dl-checkbox-row">
+              <input id="yt-batch-skip" type="checkbox" checked />
+              <span>Lewati otomatis video/lagu yang sudah pernah diunduh sebelumnya (anti-duplikat)</span>
+            </label>
+
+            <div class="action-bar" style="margin-top:18px;margin-bottom:0">
+              <button type="submit" id="btn-yt-batch-start" class="btn-primary">⬇ Mulai Bulk Download</button>
+              <button type="button" id="btn-yt-batch-clear" class="btn-secondary">Bersihkan Teks</button>
+            </div>
+          </form>
+
+          <!-- SINGLE DOWNLOAD FORM -->
+          <form id="yt-download-form" class="hidden">
+            <div class="form-field" style="margin-top:0">
+              <label for="yt-url-input">Link YouTube / YouTube Music atau Judul Lagu</label>
               <div class="dl-url-row">
-                <input id="yt-url-input" class="text-input" type="url" required placeholder="https://www.youtube.com/watch?v=... atau https://music.youtube.com/..." />
+                <input id="yt-url-input" class="text-input" type="text" required placeholder="https://www.youtube.com/watch?v=... atau ketik Artis - Judul" />
                 <button type="button" id="btn-yt-preview" class="btn-secondary">Cek Info</button>
               </div>
             </div>
@@ -1737,6 +2671,13 @@
                   <option value="YouTube"></option>
                   ${state.allFolders.map((f) => `<option value="${escapeHtml(f)}"></option>`).join("")}
                 </datalist>
+              </div>
+
+              <div class="form-field" style="margin-top:0">
+                <label for="yt-single-playlist">Juga Masukkan ke Playlist</label>
+                <select id="yt-single-playlist" class="select-input">
+                  ${playlistOptionsHtml}
+                </select>
               </div>
 
               <div class="form-field" style="margin-top:0">
@@ -1764,21 +2705,135 @@
               <span>Download seluruh isi playlist jika link berupa YouTube Playlist</span>
             </label>
 
+            <label class="dl-checkbox-row">
+              <input id="yt-single-autocat" type="checkbox" checked />
+              <span>✨ Auto-Kategorisasi &amp; rapikan ke folder + playlist kategori</span>
+            </label>
+
+            <label class="dl-checkbox-row">
+              <input id="yt-single-skip" type="checkbox" checked />
+              <span>Lewati otomatis jika sudah pernah diunduh sebelumnya</span>
+            </label>
+
             <div class="action-bar" style="margin-top:18px;margin-bottom:0">
               <button type="submit" id="btn-yt-start" class="btn-primary">⬇ Download ke Folder Samba</button>
-              <span style="font-size:12px;color:var(--text-secondary)">Otomatis ekstrak cover art & metadata via ffmpeg lalu masuk library</span>
+              <span style="font-size:12px;color:var(--text-secondary)">Otomatis ekstrak cover art &amp; metadata via ffmpeg lalu masuk library</span>
             </div>
           </form>
         </div>
 
         <div class="section-heading">
-          <h2>Antrean & Riwayat Download</h2>
+          <div>
+            <h2>Antrean &amp; Riwayat Download</h2>
+            <div id="dl-jobs-stats" style="font-size:12px;color:var(--text-secondary);margin-top:2px"></div>
+          </div>
+          <div class="dl-jobs-header-actions">
+            <button type="button" id="btn-dl-cancel-all" class="btn-danger hidden" style="padding:6px 12px;font-size:12px">Batalkan Semua</button>
+            <button type="button" id="btn-dl-clear-done" class="btn-secondary hidden" style="padding:6px 12px;font-size:12px">Bersihkan Selesai</button>
+          </div>
         </div>
         <div id="dl-jobs-list" class="dl-jobs-list"></div>
       </div>
     `;
 
     renderDownloadJobsList();
+
+    // Tab switching
+    const tabBulk = $("#tab-dl-bulk", container);
+    const tabSingle = $("#tab-dl-single", container);
+    const batchForm = $("#yt-batch-form", container);
+    const singleForm = $("#yt-download-form", container);
+
+    tabBulk.addEventListener("click", () => {
+      tabBulk.classList.add("active");
+      tabSingle.classList.remove("active");
+      batchForm.classList.remove("hidden");
+      singleForm.classList.add("hidden");
+    });
+    tabSingle.addEventListener("click", () => {
+      tabSingle.classList.add("active");
+      tabBulk.classList.remove("active");
+      singleForm.classList.remove("hidden");
+      batchForm.classList.add("hidden");
+    });
+
+    // Batch input counter
+    const batchInput = $("#yt-batch-input", container);
+    const batchCount = $("#yt-batch-count", container);
+    const batchStartBtn = $("#btn-yt-batch-start", container);
+    const countBatchLines = () => {
+      const lines = batchInput.value
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length >= 2 && !l.startsWith("#"));
+      const unique = new Set(lines.map((l) => l.toLowerCase())).size;
+      batchCount.textContent = `${unique} item`;
+      batchStartBtn.textContent = unique > 0 ? `⬇ Mulai Bulk Download (${unique} Item)` : "⬇ Mulai Bulk Download";
+      return unique;
+    };
+    batchInput.addEventListener("input", countBatchLines);
+    $("#btn-yt-batch-clear", container).addEventListener("click", () => {
+      batchInput.value = "";
+      countBatchLines();
+    });
+
+    batchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const raw = batchInput.value.trim();
+      if (!raw) {
+        toast("Paste minimal 1 link atau judul lagu terlebih dahulu", "info");
+        return;
+      }
+      batchStartBtn.disabled = true;
+      try {
+        const plVal = $("#yt-batch-playlist", container).value;
+        const res = await api("/api/yt/batch", {
+          method: "POST",
+          body: JSON.stringify({
+            items: raw,
+            folder: $("#yt-batch-folder", container).value.trim(),
+            format: $("#yt-batch-format", container).value,
+            quality: $("#yt-batch-quality", container).value,
+            autoCategorize: $("#yt-batch-autocat", container).checked,
+            targetPlaylistId: plVal ? Number(plVal) : null,
+            skipExisting: $("#yt-batch-skip", container).checked,
+          }),
+        });
+        for (const job of res.jobs || []) {
+          upsertDownloadJob(job);
+        }
+        updateDownloadBadge();
+        renderDownloadJobsList();
+        toast(`${res.count} item dimasukkan ke antrean download!`, "success");
+        batchInput.value = "";
+        countBatchLines();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        batchStartBtn.disabled = false;
+      }
+    });
+
+    // Clear finished / Cancel all jobs
+    $("#btn-dl-clear-done", container).addEventListener("click", async () => {
+      const res = await api("/api/yt/jobs/clear", { method: "POST" }).catch(() => null);
+      if (res) {
+        state.downloadJobs = res.jobs || [];
+        updateDownloadBadge();
+        renderDownloadJobsList();
+        toast(`${res.removed} riwayat dibersihkan`, "info");
+      }
+    });
+    $("#btn-dl-cancel-all", container).addEventListener("click", async () => {
+      if (!confirm("Batalkan semua antrean download yang sedang berjalan/menunggu?")) return;
+      const res = await api("/api/yt/jobs/cancel-all", { method: "POST" }).catch(() => null);
+      if (res) {
+        state.downloadJobs = res.jobs || [];
+        updateDownloadBadge();
+        renderDownloadJobsList();
+        toast(`${res.cancelled} antrean dibatalkan`, "info");
+      }
+    });
 
     const urlInput = $("#yt-url-input", container);
     const filenameInput = $("#yt-filename-input", container);
@@ -1792,8 +2847,8 @@
 
     previewBtn.addEventListener("click", async () => {
       const url = urlInput.value.trim();
-      if (!url) {
-        toast("Paste link YouTube terlebih dahulu", "info");
+      if (!url || !/^https?:\/\//i.test(url)) {
+        toast("Cek Info hanya untuk link URL https://... (judul teks bisa langsung klik Download)", "info");
         return;
       }
       previewBtn.disabled = true;
@@ -1831,13 +2886,14 @@
       }
     });
 
-    $("#yt-download-form", container).addEventListener("submit", async (e) => {
+    singleForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const url = urlInput.value.trim();
       if (!url) return;
       const startBtn = $("#btn-yt-start", container);
       startBtn.disabled = true;
       try {
+        const plVal = $("#yt-single-playlist", container).value;
         const job = await api("/api/yt/download", {
           method: "POST",
           body: JSON.stringify({
@@ -1846,6 +2902,9 @@
             format: $("#yt-format-select", container).value,
             quality: $("#yt-quality-select", container).value,
             allowPlaylist: $("#yt-playlist-check", container).checked,
+            autoCategorize: $("#yt-single-autocat", container).checked,
+            targetPlaylistId: plVal ? Number(plVal) : null,
+            skipExisting: $("#yt-single-skip", container).checked,
             customFilename: filenameInput.value.trim() || undefined,
             title: state.downloadPreview?.webpageUrl === url ? state.downloadPreview.title : undefined,
             artist: state.downloadPreview?.webpageUrl === url ? state.downloadPreview.channel : undefined,
@@ -1873,33 +2932,55 @@
   function renderQueueDrawer() {
     const p = getActivePlayer();
     const el = $("#queue-content");
+    const src = p.nonstopSource || "playlists";
+
+    const headerControls = `
+      <div style="font-size:12px;color:var(--text-secondary);padding:0 4px 10px;display:flex;flex-direction:column;gap:8px">
+        <div>
+          Output: <strong style="color:${state.outputMode === "alsa" ? "var(--accent)" : "#fff"}">${state.outputMode === "alsa" ? "DietPi Speaker (ALSA)" : `${escapeHtml(state.deviceLabel)} (Web)`}</strong>
+          ${p.autoNonstop ? ` • <strong style="color:var(--accent)">∞ 24/7 Nonstop</strong>` : ""}
+        </div>
+        ${p.currentPlaylistName ? `<div>Sumber aktif: <strong style="color:#fff">${escapeHtml(p.currentPlaylistName)}</strong></div>` : ""}
+        <div class="queue-controls-row">
+          <select id="queue-source-select" class="compact-select" title="Sumber Radio 24/7">
+            <option value="playlists" ${src === "playlists" ? "selected" : ""}>Playlists</option>
+            <option value="folders" ${src === "folders" ? "selected" : ""}>Folders</option>
+            <option value="liked" ${src === "liked" ? "selected" : ""}>Liked</option>
+            <option value="all" ${src === "all" ? "selected" : ""}>Semua</option>
+          </select>
+          <button id="btn-queue-random-pl" class="btn-secondary" style="padding:6px 11px;font-size:12px">🎲 Random</button>
+          ${p.queue && p.queue.length > 1 ? `<button id="btn-queue-clear" class="btn-danger" style="padding:6px 11px;font-size:12px">🗑 Kosongkan</button>` : ""}
+        </div>
+      </div>
+    `;
+
     if (!p.queue || p.queue.length === 0) {
-      el.innerHTML = `<div class="empty-state" style="padding:30px 10px"><p>Antrean kosong</p></div>`;
+      el.innerHTML = `${headerControls}<div class="empty-state" style="padding:26px 10px"><p>Antrean kosong</p></div>`;
+      $("#btn-queue-random-pl", el)?.addEventListener("click", () => playRandomPlaylist());
+      $("#queue-source-select", el)?.addEventListener("change", (e) => setNonstopSource(e.target.value));
       return;
     }
 
     const cur = p.currentTrack;
-    const upcoming = p.queue
-      .map((t, idx) => ({ t, idx }))
-      .filter(({ idx }) => idx !== p.currentIndex);
+    const afterCurrent = [];
+    const beforeCurrent = [];
+    for (let idx = 0; idx < p.queue.length; idx++) {
+      if (idx === p.currentIndex) continue;
+      if (idx > p.currentIndex) afterCurrent.push({ t: p.queue[idx], idx });
+      else beforeCurrent.push({ t: p.queue[idx], idx });
+    }
+    const upcoming = [...afterCurrent, ...beforeCurrent];
 
     el.innerHTML = `
-      <div style="font-size:12px;color:var(--text-secondary);padding:0 4px 10px;display:flex;flex-direction:column;gap:6px">
-        <div>
-          Output: <strong style="color:${state.outputMode === "alsa" ? "var(--accent)" : "#fff"}">${state.outputMode === "alsa" ? "DietPi Speaker (ALSA)" : "Web Browser"}</strong>
-          ${p.autoNonstop ? ` • <strong style="color:var(--accent)">∞ 24/7 Nonstop</strong>` : ""}
-        </div>
-        ${p.currentPlaylistName ? `<div>Playlist aktif: <strong style="color:#fff">${escapeHtml(p.currentPlaylistName)}</strong></div>` : ""}
-        <button id="btn-queue-random-pl" class="btn-secondary" style="padding:6px 12px;font-size:12px;align-self:flex-start">🎲 Ganti ke Random Playlist</button>
-      </div>
+      ${headerControls}
       ${
         cur
           ? `<div class="queue-section-label">Now Playing</div>
              <div class="queue-item active">
                <div class="track-thumb">${coverImgHtml(cur.cover_key)}</div>
                <div class="track-title-wrap">
-                 <div class="track-title-text" style="max-width:220px">${escapeHtml(cur.title)}</div>
-                 <div class="track-artist-text" style="max-width:220px">${escapeHtml(cur.artist)}</div>
+                 <div class="track-title-text">${escapeHtml(cur.title)}</div>
+                 <div class="track-artist-text">${escapeHtml(cur.artist)}</div>
                </div>
              </div>`
           : ""
@@ -1911,20 +2992,34 @@
         <div class="queue-item" data-queue-idx="${idx}">
           <div class="track-thumb">${coverImgHtml(t.cover_key)}</div>
           <div class="track-title-wrap">
-            <div class="track-title-text" style="max-width:220px">${escapeHtml(t.title)}</div>
-            <div class="track-artist-text" style="max-width:220px">${escapeHtml(t.artist)}</div>
+            <div class="track-title-text">${escapeHtml(t.title)}</div>
+            <div class="track-artist-text">${escapeHtml(t.artist)}</div>
           </div>
+          <button class="queue-remove-btn" type="button" data-queue-remove="${idx}" title="Hapus dari antrean">✕</button>
         </div>`
         )
         .join("")}
     `;
 
     $("#btn-queue-random-pl", el)?.addEventListener("click", () => playRandomPlaylist());
+    $("#queue-source-select", el)?.addEventListener("change", (e) => setNonstopSource(e.target.value));
+    $("#btn-queue-clear", el)?.addEventListener("click", () => clearUpcomingQueue());
+
+    $$("[data-queue-remove]", el).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removeFromQueueAt(Number(btn.dataset.queueRemove));
+      });
+    });
 
     $$("[data-queue-idx]", el).forEach((row) => {
-      row.addEventListener("click", () => {
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("[data-queue-remove]")) return;
         const idx = Number(row.dataset.queueIdx);
-        playTracks(p.queue, idx);
+        playTracks(p.queue, idx, 0, {
+          playlistId: p.currentPlaylistId,
+          playlistName: p.currentPlaylistName,
+        });
       });
     });
   }
@@ -1953,6 +3048,14 @@
 
     menu.innerHTML = `
       <button class="ctx-item" data-ctx="play-now">▶ Putar Sekarang</button>
+      <button class="ctx-item" data-ctx="play-next">⏭ Putar Berikutnya (Play Next)</button>
+      ${
+        state.outputMode === "alsa"
+          ? `<button class="ctx-item" data-ctx="play-web">📱 Putar di ${escapeHtml(state.deviceLabel)} (Terpisah)</button>`
+          : state.alsa.available
+            ? `<button class="ctx-item" data-ctx="play-alsa">🔊 Putar di Speaker ALSA</button>`
+            : ""
+      }
       <button class="ctx-item" data-ctx="queue">＋ Tambah ke Antrean</button>
       <button class="ctx-item" data-ctx="like">${track.is_liked ? "💔 Hapus dari Liked" : "💚 Tambah ke Liked"}</button>
       <button class="ctx-item" data-ctx="rename">✏️ Rename / Edit Info</button>
@@ -1981,7 +3084,32 @@
 
       if (action === "play-now") {
         const idx = state.currentViewTracks.findIndex((t) => t.id === track.id);
-        await playTracks(state.currentViewTracks.length ? state.currentViewTracks : [track], Math.max(0, idx));
+        await playTracks(
+          state.currentViewTracks.length ? state.currentViewTracks : [track],
+          Math.max(0, idx),
+          0,
+          { playlistId: opts.playlistId ?? null, playlistName: opts.playlistName ?? null }
+        );
+      } else if (action === "play-next") {
+        await playNextInQueue(track);
+      } else if (action === "play-web") {
+        const idx = state.currentViewTracks.findIndex((t) => t.id === track.id);
+        await switchOutputMode("web");
+        await playWebTracks(
+          state.currentViewTracks.length ? state.currentViewTracks : [track],
+          Math.max(0, idx),
+          0,
+          { playlistId: opts.playlistId ?? null, playlistName: opts.playlistName ?? null }
+        );
+      } else if (action === "play-alsa") {
+        const idx = state.currentViewTracks.findIndex((t) => t.id === track.id);
+        const ok = await playAlsaTracks(
+          state.currentViewTracks.length ? state.currentViewTracks : [track],
+          Math.max(0, idx),
+          0,
+          { playlistId: opts.playlistId ?? null, playlistName: opts.playlistName ?? null }
+        );
+        if (ok) toast(`Diputar di Speaker ALSA: ${track.title}`, "success");
       } else if (action === "queue") {
         await addToQueue(track);
       } else if (action === "like") {
@@ -2406,7 +3534,10 @@
       const h = await api("/api/health");
       state.health = h;
       $("#sidebar-samba-path").textContent = h.musicDir;
-      $("#sidebar-samba-path").title = h.musicDir;
+      $("#sidebar-samba-path").title =
+        h.autoScanMinutes > 0
+          ? `${h.musicDir} (Auto-scan otomatis tiap ${h.autoScanMinutes} menit)`
+          : h.musicDir;
       $("#sidebar-liked-count").textContent = String(h.stats?.liked_count ?? 0);
       $("#topbar-db-badge").textContent = h.dbDialect === "postgres" ? "PostgreSQL" : "SQLite";
     } catch {}
@@ -2503,6 +3634,7 @@
 
     // Player controls
     $("#btn-play-pause").addEventListener("click", playerTogglePlay);
+    $("#btn-stop").addEventListener("click", playerStop);
     $("#btn-next").addEventListener("click", playerNext);
     $("#btn-prev").addEventListener("click", playerPrev);
     $("#btn-shuffle").addEventListener("click", playerToggleShuffle);
@@ -2531,7 +3663,43 @@
       playerSetVolume(Number(e.target.value));
     });
 
-    // Output Switcher popover
+    // Fullscreen Now Playing sheet bindings
+    $("#player-expand-trigger")?.addEventListener("click", openNowPlaying);
+    $("#btn-np-close")?.addEventListener("click", closeNowPlaying);
+    $("#btn-np-queue")?.addEventListener("click", () => {
+      closeNowPlaying();
+      const drawer = $("#queue-drawer");
+      drawer.classList.remove("hidden");
+      renderQueueDrawer();
+    });
+    $("#np-like")?.addEventListener("click", () => {
+      const cur = getActivePlayer().currentTrack;
+      if (cur) toggleLike(cur.id);
+    });
+    $("#np-play-pause")?.addEventListener("click", playerTogglePlay);
+    $("#np-stop")?.addEventListener("click", playerStop);
+    $("#np-next")?.addEventListener("click", playerNext);
+    $("#np-prev")?.addEventListener("click", playerPrev);
+    $("#np-shuffle")?.addEventListener("click", playerToggleShuffle);
+    $("#np-repeat")?.addEventListener("click", playerCycleRepeat);
+    $("#np-nonstop")?.addEventListener("click", playerToggleNonstop);
+    $("#np-random")?.addEventListener("click", playRandomPlaylist);
+    $("#np-source-select")?.addEventListener("change", (e) => setNonstopSource(e.target.value));
+    $("#np-mute")?.addEventListener("click", playerToggleMute);
+    $("#np-volume-slider")?.addEventListener("input", (e) => playerSetVolume(Number(e.target.value)));
+    $("#np-normalize")?.addEventListener("click", alsaToggleNormalize);
+
+    const npSeek = $("#np-seek-slider");
+    npSeek?.addEventListener("input", () => {
+      state.isSeeking = true;
+      $("#np-time-current").textContent = formatDuration(Number(npSeek.value));
+    });
+    npSeek?.addEventListener("change", () => {
+      state.isSeeking = false;
+      playerSeek(Number(npSeek.value));
+    });
+
+    // Output & Sessions popover
     const togglePopover = (e) => {
       e.stopPropagation();
       const pop = $("#output-popover");
@@ -2541,15 +3709,76 @@
     };
     $("#btn-output-switcher").addEventListener("click", togglePopover);
     $("#topbar-output-pill").addEventListener("click", togglePopover);
+    $("#topbar-bg-session-pill")?.addEventListener("click", togglePopover);
+    $("#btn-np-session")?.addEventListener("click", togglePopover);
 
     $("#opt-output-web").addEventListener("click", async () => {
       $("#output-popover").classList.add("hidden");
-      await switchOutputMode("web", true);
+      await switchOutputMode("web");
     });
 
     $("#opt-output-alsa").addEventListener("click", async () => {
       $("#output-popover").classList.add("hidden");
-      await switchOutputMode("alsa", true);
+      await switchOutputMode("alsa");
+    });
+
+    // Inline independent mini-controls inside Sessions popover
+    $("#mini-web-toggle")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleWebPlayPause();
+    });
+    $("#mini-web-next")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      playWebNext();
+    });
+    $("#mini-web-stop")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      stopWeb();
+    });
+    $("#btn-cast-to-alsa")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      castWebToAlsa();
+    });
+
+    $("#mini-alsa-toggle")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      alsaTogglePlayPause();
+    });
+    $("#mini-alsa-next")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      alsaNext();
+    });
+    $("#mini-alsa-stop")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      alsaStop();
+    });
+    $("#mini-alsa-random")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      playAlsaRandomPlaylist();
+    });
+    $("#mini-alsa-nonstop")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      alsaToggleNonstop();
+    });
+    $("#mini-alsa-normalize")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      alsaToggleNormalize();
+    });
+    $("#mini-alsa-source")?.addEventListener("change", (e) => {
+      e.stopPropagation();
+      alsaSetNonstopSource(e.target.value);
+    });
+    $("#btn-sync-from-alsa")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      syncAlsaToWeb();
+    });
+    $("#mini-alsa-mute")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      alsaToggleMute();
+    });
+    $("#mini-alsa-volume")?.addEventListener("input", (e) => {
+      e.stopPropagation();
+      alsaSetVolume(Number(e.target.value));
     });
 
     $("#alsa-device-select").addEventListener("change", async (e) => {
@@ -2576,7 +3805,13 @@
     // Dismiss popups on outside click
     document.addEventListener("click", (e) => {
       if (!e.target.closest("#context-menu")) closeContextMenu();
-      if (!e.target.closest(".output-switcher-wrap") && !e.target.closest("#topbar-output-pill")) {
+      if (
+        !e.target.closest("#output-popover") &&
+        !e.target.closest(".output-switcher-wrap") &&
+        !e.target.closest("#topbar-output-pill") &&
+        !e.target.closest("#topbar-bg-session-pill") &&
+        !e.target.closest("#btn-np-session")
+      ) {
         $("#output-popover").classList.add("hidden");
       }
     });
@@ -2601,6 +3836,8 @@
         playerNext();
       } else if (e.key === "p" || e.key === "P") {
         playerPrev();
+      } else if (e.key === "s" || e.key === "S") {
+        playerStop();
       } else if (e.key === "m" || e.key === "M") {
         playerToggleMute();
       } else if (e.key === "ArrowRight") {
@@ -2610,6 +3847,7 @@
       } else if (e.key === "Escape") {
         closeModal();
         closeContextMenu();
+        closeNowPlaying();
         $("#output-popover").classList.add("hidden");
       }
     });
@@ -2622,6 +3860,7 @@
     await Promise.all([
       refreshHealth(),
       refreshPlaylists(),
+      restoreWebSessionState(),
       api("/api/alsa/state")
         .then((s) => {
           state.alsa = s;
