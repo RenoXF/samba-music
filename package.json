@@ -1,0 +1,13 @@
+{
+  "name": "samba-music",
+  "version": "1.0.0",
+  "description": "Spotify-like Web & ALSA Music Player built with Bun for DietPi Samba shares",
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/server.ts",
+    "dev": "bun --watch run src/server.ts",
+    "scan": "bun run src/cli-scan.ts",
+    "typecheck": "bun x tsc --noEmit"
+  },
+  "devDependencies": {}
+}

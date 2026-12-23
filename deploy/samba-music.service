@@ -1,0 +1,22 @@
+[Unit]
+Description=SambaFy - Bun Web & ALSA Music Player
+After=network-online.target postgresql.service sound.target smbd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/samba-music
+Environment="PATH=/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=/opt/samba-music/.env
+ExecStart=/root/.bun/bin/bun run src/server.ts
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+# Agar proses audio ALSA berjalan lancar tanpa lag di laptop lama
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
